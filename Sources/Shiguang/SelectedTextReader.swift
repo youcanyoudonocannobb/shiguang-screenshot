@@ -22,6 +22,12 @@ enum SelectedTextReader {
         case selected(SelectedTextSelection), tryCopy, unavailable
     }
 
+    // Web text-marker attributes, spelled out because SDKs before macOS 26
+    // don't declare the constants.
+    private static let selectedTextMarkerRange = "AXSelectedTextMarkerRange"
+    private static let stringForTextMarkerRange = "AXStringForTextMarkerRange"
+    private static let boundsForTextMarkerRange = "AXBoundsForTextMarkerRange"
+
     private static func attribute(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
         var value: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success else { return nil }
@@ -70,9 +76,9 @@ enum SelectedTextReader {
                     }
                 }
             }
-            if let markers = attribute(current, kAXSelectedTextMarkerRangeAttribute),
-               let text = string(parameter(current, kAXStringForTextMarkerRangeParameterizedAttribute, markers)) {
-                return .selected(.init(text: text, bounds: bounds(current, markers, kAXBoundsForTextMarkerRangeParameterizedAttribute)))
+            if let markers = attribute(current, selectedTextMarkerRange),
+               let text = string(parameter(current, stringForTextMarkerRange, markers)) {
+                return .selected(.init(text: text, bounds: bounds(current, markers, boundsForTextMarkerRange)))
             }
             focused = element(attribute(current, kAXParentAttribute))
         }

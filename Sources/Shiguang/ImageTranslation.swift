@@ -309,11 +309,17 @@ enum AppleImageTranslation {
     /// and later). Returns nil when the system first has to offer a language
     /// download, which needs a view to present it.
     static func translateIfInstalled(_ batch: ImageTranslationAppleBatch) async throws -> [Int: String]? {
+        // The installed-language initializer ships with the macOS 26 SDK
+        // (Swift 6.2); older toolchains always use the toolbar session.
+        #if compiler(>=6.2)
         guard #available(macOS 26.0, *) else { return nil }
         let source = Locale.Language(identifier: batch.source)
         let target = Locale.Language(identifier: batch.target)
         guard await LanguageAvailability().status(from: source, to: target) == .installed else { return nil }
         return try await translate(batch.items, with: TranslationSession(installedSource: source, target: target))
+        #else
+        return nil
+        #endif
     }
 
     /// Results are keyed by segment index.
@@ -1010,10 +1016,17 @@ enum ImageTranslationRenderer {
         } else {
             (low, high) = (line.baseline + line.em * 0.12, line.baseline + line.em * 0.4)
         }
-        let rows = Set((0..<7).map { Int((low + (high - low) * CGFloat($0) / 6).rounded(.down)) })
-            .filter { CGFloat($0) >= line.body.lowerBound && CGFloat($0) < line.body.upperBound
-                && $0 >= 0 && $0 < pixels.height }
-            .sorted()
+        // Spelled out step by step: older compilers time out on the chained version.
+        var rowSet = Set<Int>()
+        for step in 0..<7 {
+            let position: CGFloat = low + (high - low) * CGFloat(step) / 6
+            let row = Int(position.rounded(.down))
+            let rowPosition = CGFloat(row)
+            guard row >= 0, row < pixels.height,
+                  rowPosition >= line.body.lowerBound, rowPosition < line.body.upperBound else { continue }
+            rowSet.insert(row)
+        }
+        let rows = rowSet.sorted()
         let firstColumn = max(0, Int(line.ink.minX)), lastColumn = min(pixels.width, Int(line.ink.maxX)) - 1
         guard !rows.isEmpty, lastColumn > firstColumn else { return nil }
         let axis = (r: ink.r - background.r, g: ink.g - background.g, b: ink.b - background.b)
@@ -1126,7 +1139,11 @@ enum ImageTranslationRenderer {
     }
 
     private static func binKey(_ color: RGBA) -> Int {
-        (Int(color.r) >> 3) << 15 | (Int(color.g) >> 3) << 10 | (Int(color.b) >> 3) << 5 | (Int(color.a) >> 6)
+        let red: Int = Int(color.r) >> 3
+        let green: Int = Int(color.g) >> 3
+        let blue: Int = Int(color.b) >> 3
+        let alpha: Int = Int(color.a) >> 6
+        return (red << 15) | (green << 10) | (blue << 5) | alpha
     }
 
     private static func mostCommon(_ bins: [Int: Bin]) -> RGBA? {
