@@ -993,6 +993,86 @@ struct EditorFeatureChecks {
         }
     }
 
+    static func localAISettings() async throws {
+        let fm = FileManager.default
+        let home = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let magpie = home.appendingPathComponent(".config/magpie")
+        let claude = home.appendingPathComponent(".claude")
+        try fm.createDirectory(at: magpie, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: home) }
+        try fm.createDirectory(at: claude, withIntermediateDirectories: true)
+        let gateway = magpie.appendingPathComponent("gateway.json")
+        try Data(#"{"addr":"127.0.0.1:8765"}"#.utf8).write(to: gateway)
+        try Data(#"{"claude":{"fields":{"model":"provider/sample"}}}"#.utf8)
+            .write(to: magpie.appendingPathComponent("applied.json"))
+        let local = try LocalAISource.magpie.load(home: home, environment: [:])
+        try require(local.api == .openAIChat && local.key.isEmpty && local.model == "provider/sample" &&
+                    local.baseURL == "http://127.0.0.1:8765/v1", "Read Magpie's gateway and selected model")
+        let suite = "LocalAISettings." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let history = home.appendingPathComponent("history")
+        let model = AppModel(historyDirectory: history, preferences: defaults)
+        model.applyLocalAIConfiguration(local, from: .magpie)
+        try require(model.localAISource == .magpie && model.aiReady && model.aiAPIKey.isEmpty,
+                    "Magpie must be ready without a placeholder key")
+        model.aiModel = "another-listed-model"
+        let restarted = AppModel(historyDirectory: history, preferences: defaults)
+        restarted.loadStoredAIAPIKey()
+        try require(restarted.localAISource == .magpie && restarted.aiAPIKey.isEmpty,
+                    "Changing models or reopening settings must preserve the source")
+        restarted.aiBaseURL = "https://manual.invalid/v1"
+        try require(restarted.localAISource == nil && !restarted.aiReady,
+                    "Changing the endpoint restores manual credential entry")
+        try Data(#"{"addr":"elsewhere.invalid:8765"}"#.utf8).write(to: gateway)
+        do {
+            _ = try LocalAISource.magpie.load(home: home, environment: [:])
+            try require(false, "Magpie must be a local gateway")
+        } catch LocalAISource.ReadError.address {}
+
+        let file = claude.appendingPathComponent("settings.json")
+        try Data(#"{"env":{"ANTHROPIC_API_KEY":"sample-key"},"model":"sample-model"}"#.utf8).write(to: file)
+        let direct = try LocalAISource.claudeCode.load(home: home, environment: [:])
+        try require(direct.api == .anthropicMessages && direct.key == "sample-key" &&
+                    direct.baseURL == AITranslationAPI.anthropicMessages.defaultBaseURL,
+                    "Use native authentication for an explicit API key")
+        try Data(#"{"apiKeyHelper":"fake-helper"}"#.utf8).write(to: file)
+        do {
+            _ = try LocalAISource.claudeCode.load(home: home, environment: [:])
+            try require(false, "A helper-only configuration cannot supply an API key")
+        } catch LocalAISource.ReadError.credentials {}
+
+        try Data(#"""
+        {"model":"lower-priority","env":{"ANTHROPIC_MODEL":"sonnet[1m]","ANTHROPIC_AUTH_TOKEN":"sample-token",
+        "ANTHROPIC_BASE_URL":"https://relay.invalid/proxy/v1/messages",
+        "ANTHROPIC_DEFAULT_SONNET_MODEL":"provider/sample[1m]"}}
+        """#.utf8).write(to: file)
+        let proxy = try LocalAISource.claudeCode.load(home: home, environment: [:])
+        try require(proxy.api == .anthropicBearer && proxy.model == "provider/sample" &&
+                    proxy.baseURL == "https://relay.invalid/proxy/v1", "Resolve model tiers and proxy paths")
+        let config = AITranslationConfiguration(baseURL: proxy.baseURL, model: proxy.model, api: proxy.api)
+        let options = URLSessionConfiguration.ephemeral
+        options.protocolClasses = [MockAIURLProtocol.self]
+        let service = AITranslationService(session: URLSession(configuration: options))
+        MockAIURLProtocol.handler = { request in
+            guard request.value(forHTTPHeaderField: "Authorization") == "Bearer sample-token",
+                  request.value(forHTTPHeaderField: "x-api-key") == nil,
+                  request.value(forHTTPHeaderField: "anthropic-version") == "2023-06-01"
+            else { return (401, Data()) }
+            switch (request.httpMethod, request.url?.path) {
+            case ("GET", "/proxy/v1/models"): return (200, Data(#"{"data":[{"id":"provider/sample"}]}"#.utf8))
+            case ("POST", "/proxy/v1/messages"): return (200, Data(#"{"content":[{"text":"你好"}]}"#.utf8))
+            default: return (404, Data())
+            }
+        }
+        defer { MockAIURLProtocol.handler = nil }
+        let models = try await service.fetchModels(configuration: config, apiKey: proxy.key)
+        let translation = try await service.translate(text: "hello", source: "en", target: "zh-Hans",
+                                                      configuration: config, apiKey: proxy.key)
+        try require(models.first?.id == proxy.model && translation == "你好",
+                    "Imported bearer credentials must work for model discovery and translation")
+    }
+
     static func aiModelDiscovery() async throws {
         let openAI = AITranslationConfiguration(
             baseURL: "https://api.example.com/v1",
@@ -2035,6 +2115,7 @@ struct EditorFeatureChecks {
             ("selected_text_translation", selectedTextTranslation),
             ("ai_translation_request_contract", aiTranslationRequests),
             ("ai_model_discovery", aiModelDiscovery),
+            ("local_ai_settings", localAISettings),
             ("ai_protocol_auto_fallback", aiProtocolAutoFallback),
             ("ai_translation_server_error", aiTranslationErrors),
             ("ai_protocol_compatibility", aiProtocolCompatibility),

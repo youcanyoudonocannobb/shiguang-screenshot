@@ -32,11 +32,16 @@ final class AppModel: ObservableObject {
     @Published var translationProvider: TranslationProvider {
         didSet { preferences.set(translationProvider.rawValue, forKey: "translationProvider") }
     }
+    @Published private(set) var localAISource: LocalAISource? {
+        didSet { preferences.set(localAISource?.rawValue ?? "manual", forKey: Self.aiSourceKey) }
+    }
+    private static let aiSourceKey = "aiConfigurationSource"
     @Published var aiAPI: AITranslationAPI = AITranslationAPI(
         rawValue: UserDefaults.standard.string(forKey: "aiAPI") ?? ""
     ) ?? .openAIChat {
         didSet {
             UserDefaults.standard.set(aiAPI.rawValue, forKey: "aiAPI")
+            if aiAPI != oldValue && !isApplyingDetectedAIAPI { useManualAIConfiguration() }
             if !isApplyingDetectedAIAPI { resetAIModelDiscovery() }
         }
     }
@@ -83,6 +88,7 @@ final class AppModel: ObservableObject {
         ?? AITranslationConfiguration().baseURL {
         didSet {
             UserDefaults.standard.set(aiBaseURL, forKey: "aiBaseURL")
+            if aiBaseURL != oldValue { useManualAIConfiguration() }
             resetAIModelDiscovery()
         }
     }
@@ -100,6 +106,7 @@ final class AppModel: ObservableObject {
     @Published var aiAPIKey: String = "" {
         didSet {
             guard !isSwitchingAIKey else { return }
+            if aiAPIKey != oldValue { useManualAIConfiguration() }
             aiKeyLoadGeneration = UUID()
             scheduleAIKeySave()
             resetAIModelDiscovery()
@@ -283,6 +290,7 @@ final class AppModel: ObservableObject {
          recognizeImage: @escaping (CGImage) async throws -> String = OCRService.recognize,
          ocrTiming: OCRTimingPolicy = OCRTimingPolicy()) {
         self.preferences = preferences
+        localAISource = preferences.string(forKey: Self.aiSourceKey).flatMap(LocalAISource.init(rawValue:))
         self.recognizeImage = recognizeImage
         self.ocrTiming = ocrTiming
         let initialTranslationProvider: TranslationProvider
@@ -385,7 +393,34 @@ final class AppModel: ObservableObject {
         if appLanguage != previousLanguage { languageChanged?() }
     }
 
+    func useManualAIConfiguration() {
+        localAISource = nil
+        aiTestMessage = nil
+    }
+
+    func applyLocalAIConfiguration(_ profile: LocalAIConfiguration, from source: LocalAISource) {
+        applyImportedAIConfiguration(api: profile.api, baseURL: profile.baseURL,
+                                     model: profile.model, instructions: aiInstructions)
+        if source == .magpie {
+            useMagpieGateway()
+        } else {
+            aiAPIKey = profile.key
+            localAISource = source
+        }
+    }
+
+    private func useMagpieGateway() {
+        aiKeyLoadGeneration = UUID()
+        aiKeyLoadTask?.cancel()
+        preferences.set(true, forKey: Self.manualAIKeyEntryKey(for: aiAPI))
+        isSwitchingAIKey = true
+        aiAPIKey = ""
+        isSwitchingAIKey = false
+        localAISource = .magpie
+    }
+
     func applyImportedAIConfiguration(api: AITranslationAPI, baseURL: String, model: String, instructions: String) {
+        useManualAIConfiguration()
         let endpointChanged = aiAPI != api || aiBaseURL.trimmingCharacters(in: .whitespacesAndNewlines) !=
             baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
         aiTestTask?.cancel()
@@ -454,7 +489,7 @@ final class AppModel: ObservableObject {
     }
 
     private func loadStoredAIAPIKey(for api: AITranslationAPI) {
-        guard !preferences.bool(forKey: Self.manualAIKeyEntryKey(for: api)) else { return }
+        guard localAISource != .magpie, !preferences.bool(forKey: Self.manualAIKeyEntryKey(for: api)) else { return }
         let generation = UUID()
         aiKeyLoadGeneration = generation
         aiKeyLoadTask?.cancel()
@@ -465,6 +500,14 @@ final class AppModel: ObservableObject {
             guard let self, !Task.isCancelled,
                   self.aiKeyLoadGeneration == generation,
                   self.aiAPI == api else { return }
+            // Older imports persisted a dummy token and did not record the source.
+            if self.preferences.object(forKey: Self.aiSourceKey) == nil, key == "magpie",
+               api == .openAIChat || api == .openAIResponses,
+               self.aiBaseURL == (try? LocalAISource.magpieGatewayURL()) {
+                self.useMagpieGateway()
+                self.aiKeyLoadTask = nil
+                return
+            }
             self.isSwitchingAIKey = true
             self.aiAPIKey = key
             self.isSwitchingAIKey = false

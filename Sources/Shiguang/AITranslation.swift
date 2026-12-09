@@ -26,6 +26,7 @@ enum AITranslationAPI: String, Codable, CaseIterable, Identifiable {
     case openAIChat
     case openAIResponses
     case anthropicMessages
+    case anthropicBearer
     case gemini
 
     var id: String { rawValue }
@@ -35,6 +36,7 @@ enum AITranslationAPI: String, Codable, CaseIterable, Identifiable {
         case .openAIChat: return "OpenAI Chat"
         case .openAIResponses: return "OpenAI Responses"
         case .anthropicMessages: return "Claude Messages"
+        case .anthropicBearer: return "Claude Messages (Bearer)"
         case .gemini: return "Gemini"
         }
     }
@@ -45,7 +47,7 @@ enum AITranslationAPI: String, Codable, CaseIterable, Identifiable {
             return "兼容 OpenAI Chat Completions 的云端或本地服务"
         case .openAIResponses:
             return "OpenAI Responses API"
-        case .anthropicMessages:
+        case .anthropicMessages, .anthropicBearer:
             return "Anthropic Claude Messages API"
         case .gemini:
             return "Google Gemini generateContent API"
@@ -56,7 +58,7 @@ enum AITranslationAPI: String, Codable, CaseIterable, Identifiable {
         switch self {
         case .openAIChat, .openAIResponses:
             return "https://api.openai.com/v1"
-        case .anthropicMessages:
+        case .anthropicMessages, .anthropicBearer:
             return "https://api.anthropic.com/v1"
         case .gemini:
             return "https://generativelanguage.googleapis.com/v1beta"
@@ -69,7 +71,7 @@ enum AITranslationAPI: String, Codable, CaseIterable, Identifiable {
             return "gpt-4o-mini"
         case .openAIResponses:
             return "gpt-5-mini"
-        case .anthropicMessages:
+        case .anthropicMessages, .anthropicBearer:
             return "claude-sonnet-4-5"
         case .gemini:
             return "gemini-2.5-flash"
@@ -247,11 +249,9 @@ struct AITranslationService {
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         let model = configuration.model.trimmingCharacters(in: .whitespacesAndNewlines)
 
+        Self.authenticate(&request, api: configuration.api, key: key)
         switch configuration.api {
         case .openAIChat:
-            if !key.isEmpty {
-                request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
-            }
             request.httpBody = try JSONSerialization.data(withJSONObject: [
                 "model": model,
                 "messages": [
@@ -261,19 +261,12 @@ struct AITranslationService {
                 "temperature": 0.2
             ])
         case .openAIResponses:
-            if !key.isEmpty {
-                request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
-            }
             request.httpBody = try JSONSerialization.data(withJSONObject: [
                 "model": model,
                 "instructions": system,
                 "input": text
             ])
-        case .anthropicMessages:
-            if !key.isEmpty {
-                request.setValue(key, forHTTPHeaderField: "x-api-key")
-            }
-            request.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
+        case .anthropicMessages, .anthropicBearer:
             request.httpBody = try JSONSerialization.data(withJSONObject: [
                 "model": model,
                 "max_tokens": 4096,
@@ -282,9 +275,6 @@ struct AITranslationService {
                 "messages": [["role": "user", "content": text]]
             ])
         case .gemini:
-            if !key.isEmpty {
-                request.setValue(key, forHTTPHeaderField: "x-goog-api-key")
-            }
             request.httpBody = try JSONSerialization.data(withJSONObject: [
                 "systemInstruction": ["parts": [["text": system]]],
                 "contents": [["role": "user", "parts": [["text": text]]]],
@@ -353,21 +343,7 @@ struct AITranslationService {
         request.httpMethod = "GET"
         request.timeoutInterval = 30
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        switch configuration.api {
-        case .openAIChat, .openAIResponses:
-            if !key.isEmpty {
-                request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
-            }
-        case .anthropicMessages:
-            if !key.isEmpty {
-                request.setValue(key, forHTTPHeaderField: "x-api-key")
-            }
-            request.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
-        case .gemini:
-            if !key.isEmpty {
-                request.setValue(key, forHTTPHeaderField: "x-goog-api-key")
-            }
-        }
+        Self.authenticate(&request, api: configuration.api, key: key)
 
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse else {
@@ -379,6 +355,28 @@ struct AITranslationService {
         let models = Self.models(from: data, api: configuration.api)
         guard !models.isEmpty else { throw AITranslationError.aiEmptyModelList }
         return models
+    }
+
+    private static func authenticate(_ request: inout URLRequest, api: AITranslationAPI, key: String) {
+        switch api {
+        case .openAIChat, .openAIResponses:
+            if !key.isEmpty {
+                request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+            }
+        case .anthropicMessages, .anthropicBearer:
+            if !key.isEmpty {
+                if api == .anthropicBearer {
+                    request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+                } else {
+                    request.setValue(key, forHTTPHeaderField: "x-api-key")
+                }
+            }
+            request.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
+        case .gemini:
+            if !key.isEmpty {
+                request.setValue(key, forHTTPHeaderField: "x-goog-api-key")
+            }
+        }
     }
 
     static func endpoint(for baseURL: String) -> URL? {
@@ -405,7 +403,7 @@ struct AITranslationService {
         case .openAIResponses:
             guard !path.hasSuffix("responses") else { return components.url }
             suffix = "responses"
-        case .anthropicMessages:
+        case .anthropicMessages, .anthropicBearer:
             guard !path.hasSuffix("messages") else { return components.url }
             suffix = "messages"
         case .gemini:
@@ -459,7 +457,7 @@ struct AITranslationService {
         guard let components = URLComponents(string: trimmed),
               let scheme = components.scheme?.lowercased(),
               let host = components.host?.lowercased() else { return nil }
-        let loopback = ["localhost", "127.0.0.1", "::1", "0.0.0.0"].contains(host)
+        let loopback = ["localhost", "127.0.0.1", "::1", "[::1]", "0.0.0.0"].contains(host)
         guard scheme == "https" || (allowInsecureLoopback && scheme == "http" && loopback) else {
             return nil
         }
@@ -469,7 +467,7 @@ struct AITranslationService {
     static func isLoopbackBaseURL(_ value: String) -> Bool {
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let host = URLComponents(string: trimmed)?.host?.lowercased() else { return false }
-        return ["localhost", "127.0.0.1", "::1", "0.0.0.0"].contains(host)
+        return ["localhost", "127.0.0.1", "::1", "[::1]", "0.0.0.0"].contains(host)
     }
 
     static func fallbackAPI(for current: AITranslationAPI, after error: Error) -> AITranslationAPI? {
@@ -484,7 +482,7 @@ struct AITranslationService {
         switch current {
         case .openAIChat: return .openAIResponses
         case .openAIResponses: return .openAIChat
-        case .anthropicMessages, .gemini: return nil
+        case .anthropicMessages, .anthropicBearer, .gemini: return nil
         }
     }
 
@@ -513,7 +511,7 @@ struct AITranslationService {
             return output.flatMap { item in
                 (item["content"] as? [[String: Any]])?.compactMap(textFromPart) ?? []
             }.joined()
-        case .anthropicMessages:
+        case .anthropicMessages, .anthropicBearer:
             guard let parts = root["content"] as? [[String: Any]] else { return nil }
             return parts.compactMap { $0["text"] as? String }.joined()
         case .gemini:
@@ -539,7 +537,7 @@ struct AITranslationService {
                 records = root["models"] as? [[String: Any]]
                     ?? root["data"] as? [[String: Any]]
                     ?? []
-            case .openAIChat, .openAIResponses, .anthropicMessages:
+            case .openAIChat, .openAIResponses, .anthropicMessages, .anthropicBearer:
                 records = root["data"] as? [[String: Any]]
                     ?? root["models"] as? [[String: Any]]
                     ?? []

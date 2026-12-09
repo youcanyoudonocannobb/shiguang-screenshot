@@ -665,6 +665,28 @@ private struct SettingsDetailView: View {
 
             if model.translationProvider == .ai {
                 SettingsSection("AI 服务") {
+                    SettingsRow("配置来源") {
+                        Menu {
+                            Button {
+                                revealsAIKey = false
+                                model.useManualAIConfiguration()
+                            } label: {
+                                if model.localAISource == nil { Label("手动配置", systemImage: "checkmark") }
+                                else { Text("手动配置") }
+                            }
+                            Divider()
+                            ForEach(LocalAISource.allCases, id: \.self) { source in
+                                Button { importLocalAI(source) } label: {
+                                    if model.localAISource == source { Label(source.title, systemImage: "checkmark") }
+                                    else { Text(source.title) }
+                                }
+                            }
+                        } label: {
+                            Text(model.localAISource?.title ?? L("手动配置"))
+                        }
+                        .fixedSize()
+                    }
+                    SettingsSeparator()
                     SettingsRow("协议") {
                         Picker("AI 协议", selection: Binding(
                             get: { model.aiAPI },
@@ -692,7 +714,9 @@ private struct SettingsDetailView: View {
                             Image(systemName: message.hasPrefix("已获取")
                                   ? "checkmark.circle"
                                   : message.hasPrefix("正在") ? "arrow.clockwise" : "exclamationmark.circle")
-                            Text(message)
+                            Text(!model.aiModels.isEmpty && !model.aiModel.isEmpty &&
+                                 !model.aiModels.contains(where: { $0.id == model.aiModel })
+                                 ? L("当前模型未出现在服务列表中，可从右侧改选。") : message)
                                 .fixedSize(horizontal: false, vertical: true)
                             Spacer(minLength: 0)
                         }
@@ -704,21 +728,12 @@ private struct SettingsDetailView: View {
                         .padding(.bottom, 8)
                     }
                     SettingsSeparator()
-                    SettingsFieldRow("API Key") {
-                        HStack(spacing: 8) {
-                            Group {
-                                if revealsAIKey { TextField("输入 API Key", text: $model.aiAPIKey) }
-                                else { SecureField("输入 API Key", text: $model.aiAPIKey) }
-                            }
-                            .accessibilityLabel("AI API Key")
-                            Button { revealsAIKey.toggle() } label: {
-                                Image(systemName: revealsAIKey ? "eye.slash" : "eye")
-                                    .foregroundStyle(Palette.muted)
-                            }
-                            .buttonStyle(.plain)
-                            .help(revealsAIKey ? "隐藏 API Key" : "显示 API Key")
-                            .accessibilityLabel(revealsAIKey ? "隐藏 API Key" : "显示 API Key")
+                    if model.localAISource == .magpie {
+                        SettingsRow("API Key") {
+                            Text("本机网关无需密钥").foregroundStyle(Palette.muted)
                         }
+                    } else {
+                        aiCredentialField
                     }
                     SettingsSeparator()
                     SettingsFieldRow("附加要求") {
@@ -760,6 +775,37 @@ private struct SettingsDetailView: View {
                 SettingsSeparator()
                 SettingsActionRow(title: "划词翻译", detail: "读取其他应用选中的文字并翻译", symbol: "text.cursor",
                                   shortcut: model.selectionTranslateHotkey.symbol) { model.translateSelection?() }
+            }
+        }
+    }
+
+    private func importLocalAI(_ source: LocalAISource) {
+        do {
+            let profile = try source.load()
+            revealsAIKey = false
+            model.applyLocalAIConfiguration(profile, from: source)
+            if source == .magpie { model.fetchAIModels() }
+            else if profile.model.isEmpty { model.aiTestMessage = L("已读取配置，请获取或填写模型。") }
+        } catch {
+            model.aiTestMessage = error.localizedDescription
+        }
+    }
+
+    private var aiCredentialField: some View {
+        SettingsFieldRow("API Key") {
+            HStack(spacing: 8) {
+                Group {
+                    if revealsAIKey { TextField("输入 API Key", text: $model.aiAPIKey) }
+                    else { SecureField("输入 API Key", text: $model.aiAPIKey) }
+                }
+                .accessibilityLabel("AI API Key")
+                Button { revealsAIKey.toggle() } label: {
+                    Image(systemName: revealsAIKey ? "eye.slash" : "eye")
+                        .foregroundStyle(Palette.muted)
+                }
+                .buttonStyle(.plain)
+                .help(revealsAIKey ? "隐藏 API Key" : "显示 API Key")
+                .accessibilityLabel(revealsAIKey ? "隐藏 API Key" : "显示 API Key")
             }
         }
     }

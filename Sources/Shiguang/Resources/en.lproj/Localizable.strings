@@ -635,3 +635,13 @@
 "结果将在这里显示" = "Result will appear here";
 "启动台内可直接转换，例如 b64 5L2g5aW9 或 url Hello%20World" = "Convert in the launcher, for example b64 5L2g5aW9 or url Hello%20World";
 "无法写入系统剪贴板，请重试。" = "Couldn’t copy to the system clipboard. Try again.";
+"已读取配置" = "Settings imported";
+"无法读取配置文件，请先在所选工具中配置服务。" = "Couldn’t read the settings file. Configure the service in the selected app first.";
+"配置文件格式有误，请检查后重试。" = "The settings file is invalid. Check its format and try again.";
+"配置中的接口地址无效。" = "The endpoint in the settings file is invalid.";
+"此配置没有可直接用于翻译的 API 密钥。" = "These settings have no API credential that can be used directly for translation.";
+"已读取配置，请获取或填写模型。" = "Settings imported. Fetch the models or enter a model ID.";
+"当前模型未出现在服务列表中，可从右侧改选。" = "This model isn’t listed by the service. Choose another from the menu on the right.";
+"配置来源" = "Configuration source";
+"手动配置" = "Manual setup";
+"本机网关无需密钥" = "No key needed for the local gateway";
