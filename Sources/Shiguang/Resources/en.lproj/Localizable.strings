@@ -626,3 +626,12 @@
 
 "AI 地址中包含凭据，请移除后再导出" = "The AI URL contains credentials. Remove them before exporting.";
 "备份中的快捷键存在重复，导入后请在快捷键设置中调整。" = "The backup contains duplicate shortcuts. Adjust them in shortcut settings after importing.";
+"编码" = "Encode";
+"解码" = "Decode";
+"输入" = "Input";
+"已编码" = "Encoded";
+"已解码" = "Decoded";
+"粘贴或输入要编码或解码的内容" = "Paste or enter text to encode or decode";
+"结果将在这里显示" = "Result will appear here";
+"启动台内可直接转换，例如 b64 5L2g5aW9 或 url Hello%20World" = "Convert in the launcher, for example b64 5L2g5aW9 or url Hello%20World";
+"无法写入系统剪贴板，请重试。" = "Couldn’t copy to the system clipboard. Try again.";

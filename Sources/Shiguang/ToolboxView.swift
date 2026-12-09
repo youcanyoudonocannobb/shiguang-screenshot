@@ -2,7 +2,22 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
+final class ToolboxPanel: NSPanel {
+    override func makeFirstResponder(_ responder: NSResponder?) -> Bool {
+        let accepted = super.makeFirstResponder(responder)
+        if accepted, let editor = firstResponder as? NSTextView {
+            editor.isAutomaticQuoteSubstitutionEnabled = false
+            editor.isAutomaticDashSubstitutionEnabled = false
+            editor.isAutomaticTextReplacementEnabled = false
+            editor.isAutomaticSpellingCorrectionEnabled = false
+        }
+        return accepted
+    }
+}
+
 struct ToolboxView: View {
+    let onCopySuccess: () -> Void
+
     enum Tab: String, CaseIterable, Identifiable {
         case json
         case encoding
@@ -17,10 +32,10 @@ struct ToolboxView: View {
     @StoredState private var jsonStatus: String?
     @StoredState private var jsonStatusIsError = false
     @StoredState private var encodingMode: EncodingMode = .base64
-    @StoredState private var encodingDecoding = false
     @StoredState private var encodingInput = ""
     @StoredState private var encodingOutput = ""
     @StoredState private var encodingError: String?
+    @StoredState private var encodingStatus: String?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -52,7 +67,7 @@ struct ToolboxView: View {
                     } label: {
                         HStack(spacing: 6) {
                             Image(systemName: item.symbol).font(.system(size: 11, weight: .semibold))
-                            Text(item.title).font(.system(size: 12, weight: .medium))
+                            Text(L(item.title)).font(.system(size: 12, weight: .medium))
                         }
                         .foregroundStyle(tab == item ? Color.white : Palette.ink)
                         .padding(.horizontal, 14)
@@ -79,7 +94,11 @@ struct ToolboxView: View {
         VStack(spacing: 0) {
             toolbar
             Rectangle().fill(Palette.line).frame(height: 1)
-            TextEditor(text: $jsonText)
+            TextEditor(text: Binding(get: { jsonText }, set: { value in
+                jsonText = value
+                jsonStatus = nil
+                jsonStatusIsError = false
+            }))
                 .font(.system(size: 12.5, design: .monospaced))
                 .scrollContentBackground(.hidden)
                 .padding(.horizontal, 12).padding(.vertical, 10)
@@ -96,6 +115,18 @@ struct ToolboxView: View {
                 }
             Rectangle().fill(Palette.line).frame(height: 1)
             statusBar
+        }
+        .task(id: jsonText) {
+            let input = jsonText
+            guard !input.isEmpty, jsonStatus == nil else { return }
+            do { try await Task.sleep(for: .milliseconds(230)) } catch { return }
+            let error = await Task.detached(priority: .utility) { () -> String? in
+                do { _ = try JSONTool.parse(input); return nil }
+                catch { return error.localizedDescription }
+            }.value
+            guard !Task.isCancelled, input == jsonText, jsonStatus == nil else { return }
+            jsonStatusIsError = error != nil
+            jsonStatus = error ?? L("JSON 有效")
         }
     }
 
@@ -125,13 +156,12 @@ struct ToolboxView: View {
             }
             Spacer(minLength: 8)
             toolButton("复制", symbol: "doc.on.doc") {
-                copy(jsonText)
-                jsonStatus = "已复制"
-                jsonStatusIsError = false
+                copyAndClose(jsonText)
             }
             toolButton("清空", symbol: "xmark") {
                 jsonText = ""
                 jsonStatus = nil
+                jsonStatusIsError = false
             }
             toolButton("下载", symbol: "square.and.arrow.down") { saveJSON() }
         }
@@ -143,9 +173,9 @@ struct ToolboxView: View {
 
     private var statusBar: some View {
         HStack(spacing: 8) {
-            Image(systemName: jsonStatusIsError ? "exclamationmark.circle" : "checkmark.circle")
-                .foregroundStyle(jsonStatusIsError ? Palette.danger : Palette.success)
-            Text(jsonStatus ?? (jsonText.isEmpty ? "等待输入" : "JSON 有效"))
+            Image(systemName: jsonStatus == nil ? "ellipsis.circle" : jsonStatusIsError ? "exclamationmark.circle" : "checkmark.circle")
+                .foregroundStyle(jsonStatus == nil ? Palette.muted : jsonStatusIsError ? Palette.danger : Palette.success)
+            Text(jsonStatus ?? (jsonText.isEmpty ? L("等待输入") : "…"))
                 .font(.system(size: 11))
                 .foregroundStyle(jsonStatusIsError ? Palette.danger : Palette.muted)
             Spacer()
@@ -161,24 +191,64 @@ struct ToolboxView: View {
 
     private var encodingPane: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 10) {
-                Picker("格式", selection: $encodingMode) {
+            HStack(spacing: 8) {
+                HStack(spacing: 4) {
                     ForEach(EncodingMode.allCases) { mode in
-                        Text(mode.title).tag(mode)
+                        Button {
+                            guard encodingMode != mode else { return }
+                            encodingMode = mode
+                            encodingOutput = ""
+                            encodingError = nil
+                            encodingStatus = nil
+                        } label: {
+                            Text(mode.title)
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(encodingMode == mode ? Color.white : Palette.ink)
+                                .padding(.horizontal, 12)
+                                .frame(height: 26)
+                                .background(encodingMode == mode ? Palette.accent : Color.clear,
+                                            in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
                     }
                 }
-                .labelsHidden().pickerStyle(.segmented).frame(width: 330)
-                .animation(nil, value: encodingMode)
-                .onChange(of: encodingMode) { _, _ in encodingOutput = ""; encodingError = nil }
+                .padding(3)
+                .background(Palette.panel, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(Palette.line))
 
                 Spacer(minLength: 12)
-                Button(encodingDecoding ? "解码 ↓" : "编码 ↓") {
-                    runEncoding()
+                Button {
+                    runEncoding(decoding: false)
+                } label: {
+                    Label("编码", systemImage: "arrow.right")
                 }
                 .buttonStyle(ToolboxAccentStyle())
-                Button("交换") { swapEncoding() }
-                    .buttonStyle(ToolboxChipStyle())
-                    .disabled(encodingOutput.isEmpty)
+                .disabled(encodingInput.isEmpty)
+
+                Button {
+                    runEncoding(decoding: true)
+                } label: {
+                    Label("解码", systemImage: "arrow.left")
+                }
+                .buttonStyle(ToolboxSecondaryAccentStyle())
+                .disabled(encodingInput.isEmpty)
+
+                Button {
+                    swapEncoding()
+                } label: {
+                    Label("交换", systemImage: "arrow.left.arrow.right")
+                }
+                .buttonStyle(ToolboxChipStyle())
+                .disabled(encodingOutput.isEmpty)
+
+                Button {
+                    clearEncoding()
+                } label: {
+                    Label("清空", systemImage: "xmark")
+                }
+                .buttonStyle(ToolboxChipStyle())
+                .disabled(encodingInput.isEmpty && encodingOutput.isEmpty)
             }
             .padding(.horizontal, 16)
             .frame(height: 52)
@@ -186,22 +256,28 @@ struct ToolboxView: View {
             Rectangle().fill(Palette.line).frame(height: 1)
 
             HStack(spacing: 0) {
-                encodingPaneColumn(title: "原文", text: $encodingInput, editable: true)
+                encodingInputColumn
                 Rectangle().fill(Palette.line).frame(width: 1)
-                encodingPaneColumn(title: "结果", text: $encodingOutput, editable: false)
+                encodingOutputColumn
             }
             .frame(maxHeight: .infinity)
 
             Rectangle().fill(Palette.line).frame(height: 1)
             HStack(spacing: 8) {
                 if let encodingError {
+                    Image(systemName: "exclamationmark.circle")
+                        .foregroundStyle(Palette.danger)
                     Text(encodingError).font(.system(size: 11)).foregroundStyle(Palette.danger)
+                } else if let encodingStatus {
+                    Image(systemName: "checkmark.circle")
+                        .foregroundStyle(Palette.success)
+                    Text(encodingStatus).font(.system(size: 11)).foregroundStyle(Palette.muted)
                 } else {
                     Text("所有转换都在本机完成").font(.system(size: 11)).foregroundStyle(Palette.muted)
                 }
                 Spacer()
                 Button("复制结果") {
-                    copy(encodingOutput)
+                    copyAndClose(encodingOutput)
                 }
                 .buttonStyle(ToolboxChipStyle())
                 .disabled(encodingOutput.isEmpty)
@@ -212,30 +288,67 @@ struct ToolboxView: View {
         }
     }
 
-    private func encodingPaneColumn(title: String, text: Binding<String>, editable: Bool) -> some View {
+    private var encodingInputColumn: some View {
         VStack(spacing: 0) {
-            Text(title)
+            Text("输入")
                 .font(.system(size: 11.5, weight: .semibold))
                 .foregroundStyle(Palette.muted)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, 16)
                 .frame(height: 34)
-            TextEditor(text: text)
+            TextEditor(text: $encodingInput)
                 .font(.system(size: 12.5, design: .monospaced))
                 .scrollContentBackground(.hidden)
                 .padding(.horizontal, 10).padding(.vertical, 8)
-                .disabled(!editable)
-                .background(editable ? Palette.panel : Palette.sage.opacity(0.6))
+                .background(Palette.panel)
+                .onChange(of: encodingInput) { _, _ in
+                    encodingOutput = ""
+                    encodingError = nil
+                    encodingStatus = nil
+                }
+                .overlay(alignment: .topLeading) {
+                    if encodingInput.isEmpty {
+                        Text("粘贴或输入要编码或解码的内容")
+                            .font(.system(size: 12.5, design: .monospaced))
+                            .foregroundStyle(Palette.muted)
+                            .padding(.horizontal, 16).padding(.vertical, 16)
+                            .allowsHitTesting(false)
+                    }
+                }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    private func runEncoding() {
+    private var encodingOutputColumn: some View {
+        VStack(spacing: 0) {
+            Text("结果")
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(Palette.muted)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 16)
+                .frame(height: 34)
+            ScrollView {
+                Text(encodingOutput.isEmpty ? L("结果将在这里显示") : encodingOutput)
+                    .font(.system(size: 12.5, design: .monospaced))
+                    .foregroundStyle(encodingOutput.isEmpty ? Palette.muted : Palette.ink)
+                    .frame(maxWidth: .infinity, alignment: .topLeading)
+                    .padding(.horizontal, 14).padding(.vertical, 12)
+                    .textSelection(.enabled)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(Palette.sage.opacity(0.6))
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func runEncoding(decoding: Bool) {
         encodingError = nil
+        encodingStatus = nil
         do {
             encodingOutput = try EncodingTool.convert(encodingInput,
                                                       mode: encodingMode,
-                                                      decoding: encodingDecoding)
+                                                      decoding: decoding)
+            encodingStatus = L(decoding ? "已解码" : "已编码")
         } catch {
             encodingOutput = ""
             encodingError = error.localizedDescription
@@ -245,16 +358,23 @@ struct ToolboxView: View {
     private func swapEncoding() {
         guard !encodingOutput.isEmpty else { return }
         encodingInput = encodingOutput
-        encodingDecoding.toggle()
         encodingOutput = ""
         encodingError = nil
+        encodingStatus = nil
+    }
+
+    private func clearEncoding() {
+        encodingInput = ""
+        encodingOutput = ""
+        encodingError = nil
+        encodingStatus = nil
     }
 
     // MARK: - Helpers
 
     private func toolButton(_ title: String, symbol: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Label(title, systemImage: symbol)
+            Label(L(title), systemImage: symbol)
         }
         .disabled(jsonText.isEmpty && title != "清空")
     }
@@ -270,7 +390,7 @@ struct ToolboxView: View {
 
     private func setJSON(_ value: String, status: String) {
         jsonText = value
-        jsonStatus = status
+        jsonStatus = L(status)
         jsonStatusIsError = false
     }
 
@@ -279,11 +399,21 @@ struct ToolboxView: View {
         jsonStatusIsError = true
     }
 
-    private func copy(_ text: String) {
+    private func copyAndClose(_ text: String) {
         guard !text.isEmpty else { return }
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
-        pasteboard.setString(text, forType: .string)
+        guard pasteboard.setString(text, forType: .string) else {
+            let message = L("无法写入系统剪贴板，请重试。")
+            if tab == .json {
+                jsonStatus = message
+                jsonStatusIsError = true
+            } else {
+                encodingError = message
+            }
+            return
+        }
+        onCopySuccess()
     }
 
     private func saveJSON() {
@@ -294,7 +424,7 @@ struct ToolboxView: View {
         guard panel.runModal() == .OK, let url = panel.url else { return }
         do {
             try jsonText.write(to: url, atomically: true, encoding: .utf8)
-            jsonStatus = "已保存"
+            jsonStatus = L("已保存")
             jsonStatusIsError = false
         } catch {
             fail(error)
@@ -322,319 +452,39 @@ private struct ToolboxChipStyle: ButtonStyle {
 }
 
 private struct ToolboxAccentStyle: ButtonStyle {
+    @Environment(\.isEnabled) private var isEnabled
+
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .font(.system(size: 11.5, weight: .semibold))
             .foregroundStyle(.white)
-            .padding(.horizontal, 14)
+            .padding(.horizontal, 13)
             .frame(height: 28)
             .background(configuration.isPressed ? Palette.accentDeep : Palette.accent,
                         in: RoundedRectangle(cornerRadius: 7, style: .continuous))
             .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .opacity(isEnabled ? 1 : 0.4)
     }
 }
 
-// MARK: - JSON
+private struct ToolboxSecondaryAccentStyle: ButtonStyle {
+    @Environment(\.isEnabled) private var isEnabled
+    @StoredState private var hovered = false
 
-enum JSONToolError: LocalizedError {
-    case invalid
-
-    var errorDescription: String? {
-        switch self {
-        case .invalid: return "不是有效的 JSON"
-        }
-    }
-}
-
-enum JSONTool {
-    static func format(_ text: String) throws -> String {
-        try render(parse(text), pretty: true, ascending: nil)
-    }
-
-    static func minify(_ text: String) throws -> String {
-        try render(parse(text), pretty: false, ascending: nil)
-    }
-
-    static func reorder(_ text: String, ascending: Bool) throws -> String {
-        try render(parse(text), pretty: true, ascending: ascending)
-    }
-
-    static func parse(_ text: String) throws -> Any {
-        let data = Data(text.utf8)
-        do {
-            return try JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])
-        } catch {
-            throw JSONToolError.invalid
-        }
-    }
-
-    static func render(_ value: Any, pretty: Bool, ascending: Bool?) -> String {
-        var output = ""
-        write(value, into: &output, level: 0, pretty: pretty, ascending: ascending)
-        return output
-    }
-
-    private static func write(_ value: Any, into output: inout String,
-                              level: Int, pretty: Bool, ascending: Bool?) {
-        let indent = pretty ? String(repeating: "  ", count: level) : ""
-        let newline = pretty ? "\n" : ""
-        let nextIndent = pretty ? String(repeating: "  ", count: level + 1) : ""
-
-        if let dictionary = value as? [String: Any] {
-            if dictionary.isEmpty {
-                output += "{}"
-                return
-            }
-            var keys = Array(dictionary.keys)
-            if let ascending {
-                keys.sort { ascending ? $0 < $1 : $0 > $1 }
-            } else {
-                keys.sort()
-            }
-            output += "{" + newline
-            for (index, key) in keys.enumerated() {
-                output += nextIndent + quote(key) + (pretty ? ": " : ":")
-                write(dictionary[key] as Any, into: &output, level: level + 1, pretty: pretty, ascending: ascending)
-                if index < keys.count - 1 { output += "," }
-                output += newline
-            }
-            output += indent + "}"
-        } else if let array = value as? [Any] {
-            if array.isEmpty {
-                output += "[]"
-                return
-            }
-            output += "[" + newline
-            for (index, item) in array.enumerated() {
-                output += nextIndent
-                write(item, into: &output, level: level + 1, pretty: pretty, ascending: ascending)
-                if index < array.count - 1 { output += "," }
-                output += newline
-            }
-            output += indent + "]"
-        } else if let string = value as? String {
-            output += quote(string)
-        } else if let number = value as? NSNumber {
-            if CFGetTypeID(number) == CFBooleanGetTypeID() {
-                output += number.boolValue ? "true" : "false"
-            } else {
-                output += number.stringValue
-            }
-        } else if value is NSNull {
-            output += "null"
-        } else {
-            output += quote(String(describing: value))
-        }
-    }
-
-    private static func quote(_ value: String) -> String {
-        var result = "\""
-        for character in value.unicodeScalars {
-            switch character {
-            case "\"": result += "\\\""
-            case "\\": result += "\\\\"
-            case "\n": result += "\\n"
-            case "\r": result += "\\r"
-            case "\t": result += "\\t"
-            default:
-                if character.value < 0x20 {
-                    result += String(format: "\\u%04x", character.value)
-                } else {
-                    result.unicodeScalars.append(character)
-                }
-            }
-        }
-        return result + "\""
-    }
-
-    static func escape(_ text: String) -> String {
-        quote(text)
-    }
-
-    static func unescape(_ text: String) throws -> String {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.hasPrefix("\"") && trimmed.hasSuffix("\""),
-           let data = trimmed.data(using: .utf8),
-           let value = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]) as? String {
-            return value
-        }
-        return trimmed
-            .replacingOccurrences(of: "\\n", with: "\n")
-            .replacingOccurrences(of: "\\r", with: "\r")
-            .replacingOccurrences(of: "\\t", with: "\t")
-            .replacingOccurrences(of: "\\\"", with: "\"")
-            .replacingOccurrences(of: "\\\\", with: "\\")
-    }
-
-    /// Removes // and /* */ comments while leaving string literals untouched.
-    static func stripComments(_ text: String) -> String {
-        var result = ""
-        var index = text.startIndex
-        var inString = false
-        var escaped = false
-        while index < text.endIndex {
-            let character = text[index]
-            let next = text.index(after: index)
-            if inString {
-                result.append(character)
-                if escaped { escaped = false }
-                else if character == "\\" { escaped = true }
-                else if character == "\"" { inString = false }
-                index = next
-                continue
-            }
-            if character == "\"" {
-                inString = true
-                result.append(character)
-                index = next
-                continue
-            }
-            if character == "/", next < text.endIndex, text[next] == "/" {
-                var cursor = next
-                while cursor < text.endIndex, text[cursor] != "\n" {
-                    cursor = text.index(after: cursor)
-                }
-                index = cursor
-                continue
-            }
-            if character == "/", next < text.endIndex, text[next] == "*" {
-                var cursor = text.index(after: next)
-                while cursor < text.endIndex {
-                    let after = text.index(after: cursor)
-                    if text[cursor] == "*", after < text.endIndex, text[after] == "/" {
-                        cursor = text.index(after: after)
-                        break
-                    }
-                    cursor = after
-                }
-                index = cursor
-                continue
-            }
-            result.append(character)
-            index = next
-        }
-        return result
-    }
-}
-
-// MARK: - Encoding
-
-enum EncodingMode: String, CaseIterable, Identifiable {
-    case base64
-    case url
-    case unicode
-    case hex
-
-    var id: String { rawValue }
-
-    var title: String {
-        switch self {
-        case .base64: return "Base64"
-        case .url: return "URL"
-        case .unicode: return "Unicode"
-        case .hex: return "Hex"
-        }
-    }
-}
-
-enum EncodingToolError: LocalizedError {
-    case invalid(String)
-
-    var errorDescription: String? {
-        switch self {
-        case .invalid(let message): return message
-        }
-    }
-}
-
-enum EncodingTool {
-    static func convert(_ input: String, mode: EncodingMode, decoding: Bool) throws -> String {
-        switch (mode, decoding) {
-        case (.base64, false):
-            return Data(input.utf8).base64EncodedString()
-        case (.base64, true):
-            guard let data = Data(base64Encoded: input.trimmingCharacters(in: .whitespacesAndNewlines),
-                                  options: [.ignoreUnknownCharacters]),
-                  let text = String(data: data, encoding: .utf8) else {
-                throw EncodingToolError.invalid("不是有效的 Base64")
-            }
-            return text
-        case (.url, false):
-            var allowed = CharacterSet.alphanumerics
-            allowed.insert(charactersIn: "-._~")
-            return input.addingPercentEncoding(withAllowedCharacters: allowed) ?? input
-        case (.url, true):
-            guard let text = input.removingPercentEncoding else {
-                throw EncodingToolError.invalid("不是有效的 URL 编码")
-            }
-            return text
-        case (.unicode, false):
-            return input.unicodeScalars.map { scalar in
-                scalar.value > 0xFFFF
-                    ? String(format: "\\u%04x\\u%04x",
-                             (scalar.value - 0x10000) / 0x400 + 0xD800,
-                             (scalar.value - 0x10000) % 0x400 + 0xDC00)
-                    : String(format: "\\u%04x", scalar.value)
-            }.joined()
-        case (.unicode, true):
-            return try decodeUnicode(input)
-        case (.hex, false):
-            return Data(input.utf8).map { String(format: "%02x", $0) }.joined()
-        case (.hex, true):
-            let digits = input.filter { !$0.isWhitespace }
-            guard digits.count % 2 == 0 else {
-                throw EncodingToolError.invalid("十六进制长度必须是偶数")
-            }
-            var bytes: [UInt8] = []
-            var index = digits.startIndex
-            while index < digits.endIndex {
-                let next = digits.index(index, offsetBy: 2)
-                guard let byte = UInt8(digits[index..<next], radix: 16) else {
-                    throw EncodingToolError.invalid("包含非十六进制字符")
-                }
-                bytes.append(byte)
-                index = next
-            }
-            guard let text = String(bytes: bytes, encoding: .utf8) else {
-                throw EncodingToolError.invalid("解码结果不是有效的 UTF-8")
-            }
-            return text
-        }
-    }
-
-    private static func decodeUnicode(_ input: String) throws -> String {
-        var result = ""
-        var index = input.startIndex
-        while index < input.endIndex {
-            let character = input[index]
-            let next = input.index(after: index)
-            guard character == "\\", next < input.endIndex, input[next] == "u" else {
-                result.append(character)
-                index = next
-                continue
-            }
-            let start = input.index(next, offsetBy: 1)
-            guard let end = input.index(start, offsetBy: 4, limitedBy: input.endIndex),
-                  let value = UInt32(input[start..<end], radix: 16) else {
-                throw EncodingToolError.invalid("Unicode 转义格式不正确")
-            }
-            if value >= 0xD800 && value <= 0xDBFF,
-               end < input.endIndex,
-               input[end] == "\\" {
-                let lowStart = input.index(end, offsetBy: 2)
-                if lowStart < input.endIndex,
-                   let lowEnd = input.index(lowStart, offsetBy: 4, limitedBy: input.endIndex),
-                   let low = UInt32(input[lowStart..<lowEnd], radix: 16),
-                   low >= 0xDC00 && low <= 0xDFFF {
-                    let scalarValue = 0x10000 + (value - 0xD800) * 0x400 + (low - 0xDC00)
-                    if let scalar = Unicode.Scalar(scalarValue) { result.unicodeScalars.append(scalar) }
-                    index = lowEnd
-                    continue
-                }
-            }
-            if let scalar = Unicode.Scalar(value) { result.unicodeScalars.append(scalar) }
-            index = end
-        }
-        return result
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.system(size: 11.5, weight: .semibold))
+            .foregroundStyle(Palette.accentDeep)
+            .padding(.horizontal, 13)
+            .frame(height: 28)
+            .background(configuration.isPressed ? Palette.accent.opacity(0.24)
+                        : hovered ? Palette.accent.opacity(0.16)
+                        : Palette.accentSoft,
+                        in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .stroke(Palette.accent.opacity(0.45), lineWidth: 1))
+            .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .opacity(isEnabled ? 1 : 0.4)
+            .onHover { hovered = $0 }
     }
 }

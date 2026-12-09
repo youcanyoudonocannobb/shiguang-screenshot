@@ -884,7 +884,7 @@ private struct SettingsDetailView: View {
             }
 
             SettingsSection("工具箱") {
-                SettingsActionRow(title: "打开工具箱", detail: "JSON、Base64、URL 与编码转换",
+                SettingsActionRow(title: "打开工具箱", detail: "启动台内可直接转换，例如 b64 5L2g5aW9 或 url Hello%20World",
                                   symbol: "wrench.and.screwdriver") {
                     model.showToolbox?()
                 }

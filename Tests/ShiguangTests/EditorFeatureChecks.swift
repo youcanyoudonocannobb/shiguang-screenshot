@@ -1336,6 +1336,67 @@ struct EditorFeatureChecks {
                     "Local configuration must explicitly allow an empty API key")
     }
 
+    static func toolboxEncodingAndDecoding() async throws {
+        let sample = "NookBox 你好 😀 /?&=+"
+        for mode in EncodingMode.allCases {
+            let encoded = try EncodingTool.convert(sample, mode: mode, decoding: false)
+            let decoded = try EncodingTool.convert(encoded, mode: mode, decoding: true)
+            try require(decoded == sample, "\(mode.title) round-trip must preserve text")
+        }
+
+        let unpadded = try EncodingTool.convert("SGVsbG8", mode: .base64, decoding: true)
+        try require(unpadded == "Hello",
+                    "Unpadded Base64 must decode cleanly")
+        let jwtHeader = try EncodingTool.convert("eyJhbGciOiJIUzI1NiJ9", mode: .base64, decoding: true)
+        try require(jwtHeader == "{\"alg\":\"HS256\"}",
+                    "JWT-style Base64 must decode cleanly")
+        let urlSafe = Data("你好?>".utf8).base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+        let urlSafeDecoded = try EncodingTool.convert(urlSafe, mode: .base64, decoding: true)
+        try require(urlSafeDecoded == "你好?>",
+                    "URL-safe Base64 must decode cleanly")
+
+        var rejectedInvalidBase64 = false
+        do { _ = try EncodingTool.convert("!!!!", mode: .base64, decoding: true) }
+        catch { rejectedInvalidBase64 = true }
+        try require(rejectedInvalidBase64, "Invalid Base64 characters must throw an error")
+
+        var rejectedBadUnicode = false
+        do { _ = try EncodingTool.convert("\\uD83D\\", mode: .unicode, decoding: true) }
+        catch { rejectedBadUnicode = true }
+        try require(rejectedBadUnicode, "Truncated surrogate Unicode escape must throw instead of crashing")
+
+        let unicodeDecoded = try EncodingTool.convert("\\u{1F600}\\u4f60", mode: .unicode, decoding: true)
+        try require(unicodeDecoded == "😀你",
+                    "Braced and 4-digit Unicode escapes must both decode")
+        let hexDecoded = try EncodingTool.convert("0x48 0x65 0x6c 0x6c 0x6f", mode: .hex, decoding: true)
+        try require(hexDecoded == "Hello",
+                    "0x-prefixed hex tokens must decode")
+        let urlDecoded = try EncodingTool.convert("%E4%BD%A0%E5%A5%BD%20NookBox", mode: .url, decoding: true)
+        try require(urlDecoded == "你好 NookBox",
+                    "URL percent encoding must decode")
+    }
+
+    static func launcherCodecCommands() throws {
+        let base64 = LauncherCodecRequest("B64 5L2g5aW9")?.preview()
+        let decoded = try base64?.decoded.get()
+        try require(decoded == "你好", "A launcher Base64 command should offer the decoded UTF-8 text")
+        let spaces = LauncherCodecRequest("base64  a ")?.preview()
+        try require(spaces?.encoded == "IGEg", "Only the command separator may be removed")
+        let url = LauncherCodecRequest("url a%20b")?.preview()
+        let urlText = try url?.decoded.get()
+        try require(urlText == "a b" && url?.encoded == "a%2520b", "Both URL conversion directions must be available")
+        guard case .failure? = LauncherCodecRequest("b64 !!!!")?.preview().decoded else {
+            throw FeatureFailure(message: "Invalid input must never produce a copyable decoded value")
+        }
+        try require(LauncherCodecRequest("url")?.input == "", "Bare commands should offer an input example")
+        for search in ["base64.txt", "/tmp/url", "https://example.org", "xt 用户名称"] {
+            try require(LauncherCodecRequest(search) == nil, "Other launcher searches must stay untouched")
+        }
+    }
+
     static func textToolboxGeneration() async throws {
         try require(VariableNameTransformer.convert(
             "user profile", defaultStyle: .lowerCamel).value == "userProfile",
@@ -1977,6 +2038,8 @@ struct EditorFeatureChecks {
             ("ai_protocol_auto_fallback", aiProtocolAutoFallback),
             ("ai_translation_server_error", aiTranslationErrors),
             ("ai_protocol_compatibility", aiProtocolCompatibility),
+            ("toolbox_encoding_and_decoding", toolboxEncodingAndDecoding),
+            ("launcher_codec_commands", launcherCodecCommands),
             ("variable_names_and_random_test_data", textToolboxGeneration)
         ]
         if !ProcessInfo.processInfo.arguments.contains("--skip-video") { checks.append(("playable_mp4_and_animated_gif_export", movieAndGIF)) }

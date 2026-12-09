@@ -25,6 +25,7 @@ struct QuickToolView: View {
     @StoredState private var translationTimeoutTask: Task<Void, Never>?
     @StoredState private var fileEntries: [LauncherEntry] = []
     @StoredState private var fileSearchTask: Task<Void, Never>?
+    @StoredState private var codecPreview: (request: LauncherCodecRequest, encoded: String, decoded: Result<String, Error>)?
     @StoredState private var reportedHeight: CGFloat = QuickToolView.collapsedHeight
     @StoredState private var shrinkTask: Task<Void, Never>?
     @StateObject private var index = LauncherIndex.shared
@@ -41,12 +42,14 @@ struct QuickToolView: View {
         case command(QuickLauncherCommand)
         case entry(LauncherEntry)
         case toolbox
+        case codec(decoding: Bool)
 
         var id: String {
             switch self {
             case .command(let command): return command.id
             case .entry(let entry): return entry.id
             case .toolbox: return "toolbox"
+            case .codec(let decoding): return decoding ? "codec.decode" : "codec.encode"
             }
         }
     }
@@ -81,6 +84,9 @@ struct QuickToolView: View {
     }
 
     private var rows: [Row] {
+        if let request = LauncherCodecRequest(query) {
+            return request.input.isEmpty ? [.codec(decoding: false)] : [.codec(decoding: false), .codec(decoding: true)]
+        }
         if invocation != nil {
             return commands.map(Row.command)
         }
@@ -183,10 +189,23 @@ struct QuickToolView: View {
         .onChange(of: query) { _, _ in
             selectedIndex = 0
             errorMessage = nil
-            let effective = QuickLauncherParser.invocation(from: query)
+            let effective = LauncherCodecRequest(query) == nil ? invocation : nil
             updateTranslation(for: effective)
             seedRandomValueIfNeeded(for: effective?.command)
             scheduleFileSearch()
+        }
+        .task(id: query) {
+            codecPreview = nil
+            guard let request = LauncherCodecRequest(query), !request.input.isEmpty else { return }
+            let result: (encoded: String, decoded: Result<String, Error>)
+            if request.input.utf8.count <= 4096 {
+                result = request.preview()
+            } else {
+                do { try await Task.sleep(for: .milliseconds(120)) } catch { return }
+                result = await Task.detached(priority: .userInitiated) { request.preview() }.value
+            }
+            guard !Task.isCancelled, LauncherCodecRequest(query) == request else { return }
+            codecPreview = (request, result.encoded, result.decoded)
         }
         .onChange(of: preferredHeight, initial: true) { _, height in
             reportPanelHeight(height)
@@ -321,11 +340,35 @@ struct QuickToolView: View {
         case .entry(let entry):
             entryRow(entry, index: rowIndex)
         case .toolbox:
-            toolboxRow(index: rowIndex)
+            toolboxRow(index: rowIndex, title: L("工具箱"), detail: L("JSON、Base64、URL 与编码转换"), action: L("打开"))
+        case .codec(let decoding):
+            if let request = LauncherCodecRequest(query) {
+                if request.input.isEmpty {
+                    toolboxRow(index: rowIndex, title: request.mode.title,
+                               detail: request.mode == .base64 ? "b64 5L2g5aW9" : "url Hello%20World",
+                               action: L("输入"))
+                } else {
+                    let result = codecResult(for: request, decoding: decoding)
+                    let title = request.mode.title + " · " + L(decoding ? "解码" : "编码")
+                    switch result {
+                    case .success(let text):
+                        toolboxRow(index: rowIndex, title: title, detail: String(text.prefix(180)), action: L("复制"))
+                    case .failure(let error):
+                        toolboxRow(index: rowIndex, title: title, detail: error.localizedDescription, action: "").disabled(true)
+                    case nil:
+                        toolboxRow(index: rowIndex, title: title, detail: "…", action: "").disabled(true)
+                    }
+                }
+            }
         }
     }
 
-    private func toolboxRow(index rowIndex: Int) -> some View {
+    private func codecResult(for request: LauncherCodecRequest, decoding: Bool) -> Result<String, Error>? {
+        guard let preview = codecPreview, preview.request == request else { return nil }
+        return decoding ? preview.decoded : .success(preview.encoded)
+    }
+
+    private func toolboxRow(index rowIndex: Int, title: String, detail: String, action: String) -> some View {
         let selected = rowIndex == selectedDisplayIndex
         return Button {
             selectedIndex = rowIndex
@@ -339,17 +382,18 @@ struct QuickToolView: View {
                     .background(selected ? Palette.accent : Palette.accentSoft,
                                 in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("工具箱")
+                    Text(title)
                         .font(.system(size: 11.5, weight: .semibold))
-                    Text("JSON 转换 / 编码转换")
+                    Text(verbatim: detail)
                         .font(.system(size: 9.5))
                         .foregroundStyle(Palette.muted)
+                        .lineLimit(1)
                 }
                 Spacer(minLength: 8)
-                Text("打开")
+                Text(action)
                     .font(.system(size: 9.5, weight: .medium))
                     .foregroundStyle(selected ? Palette.ink : Palette.muted)
-                Image(systemName: "return")
+                Image(systemName: "return").opacity(action.isEmpty ? 0 : 1)
                     .font(.system(size: 8.5, weight: .semibold))
                     .foregroundStyle(Palette.muted.opacity(selected ? 1 : 0.45))
                     .frame(width: 22, height: 22)
@@ -368,7 +412,7 @@ struct QuickToolView: View {
         .onHover { hovering in
             if hovering { selectedIndex = rowIndex }
         }
-        .accessibilityLabel("工具箱，JSON 转换与编码转换")
+        .accessibilityLabel([title, detail, action].joined(separator: " "))
     }
 
     private func entryRow(_ entry: LauncherEntry, index rowIndex: Int) -> some View {
@@ -540,6 +584,15 @@ struct QuickToolView: View {
         case .toolbox:
             model.showToolbox?()
             onClose(false)
+        case .codec(let decoding):
+            guard let request = LauncherCodecRequest(query) else { return }
+            if request.input.isEmpty {
+                query = (request.mode == .base64 ? "b64 " : "url ")
+                inputFocused = true
+            } else if case .success(let value)? = codecResult(for: request, decoding: decoding) {
+                if let error = onCopy(value) { errorMessage = error }
+                else { onClose(true) }
+            }
         }
     }
 
@@ -568,7 +621,7 @@ struct QuickToolView: View {
         let lower = value.lowercased()
         // Keep the previous file results until the debounced search returns so
         // the panel does not collapse and re-expand on every keystroke.
-        guard value.count >= 2, invocation == nil,
+        guard value.count >= 2, LauncherCodecRequest(query) == nil, invocation == nil,
               !value.hasPrefix("/"), lower != "json", lower != "工具箱" else {
             fileEntries = []
             return

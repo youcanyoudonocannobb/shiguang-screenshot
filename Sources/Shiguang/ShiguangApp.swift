@@ -576,7 +576,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         if let existing = toolboxWindow {
             panel = existing
         } else {
-            let created = NSPanel(
+            let created = ToolboxPanel(
                 contentRect: NSRect(x: 0, y: 0, width: 900, height: 620),
                 styleMask: [.titled, .closable, .miniaturizable, .resizable, .utilityWindow],
                 backing: .buffered,
@@ -591,7 +591,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             created.backgroundColor = NSColor(hex: "F4F7FA")
             created.minSize = NSSize(width: 760, height: 520)
             created.contentView = NSHostingView(
-                rootView: ToolboxView().environment(\.locale, AppLanguage.stored.locale)
+                rootView: ToolboxView(onCopySuccess: { [weak created] in created?.close() })
+                    .environment(\.locale, AppLanguage.stored.locale)
             )
             created.center()
             toolboxWindow = created
