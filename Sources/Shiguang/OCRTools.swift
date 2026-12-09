@@ -78,7 +78,9 @@ enum OCRTools {
         request.recognitionLevel = .accurate
         request.usesLanguageCorrection = true
         request.automaticallyDetectsLanguage = true
-        request.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US", "ja-JP", "ko-KR"]
+        // Same languages as plain text recognition, so 原图翻译 also reads
+        // French, German and Spanish.
+        request.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US", "ja-JP", "ko-KR", "fr-FR", "de-DE", "es-ES"]
         return try await withTaskCancellationHandler {
             try await Task.detached(priority: .userInitiated) {
                 let supported = try request.supportedRecognitionLanguages()

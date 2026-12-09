@@ -1,4 +1,5 @@
 import SwiftUI
+import Translation
 
 struct AnnotationToolbar: View {
     /// Transparent room kept above the bar for the hover label.
@@ -10,10 +11,16 @@ struct AnnotationToolbar: View {
     var showsCompletion = true
     @StoredState private var showsRecordingOptions = false
     @StoredState private var showsScrollOptions = false
+    @StoredState private var showsTranslateOptions = false
     @StoredState private var showsMoreTools = false
     @StoredState private var styleTool: MarkTool?
     @StoredState private var hoveredTitle: String?
     @StoredState private var hoverFrames: [String: CGRect] = [:]
+    @StoredState private var feedbackWidth: CGFloat = 0
+    /// Several toolbars can be alive at once (editor window and on-screen
+    /// editor); only the one that started 原图翻译 runs its Apple session.
+    @StoredState private var translationHostID = UUID()
+    @StoredState private var imageTranslationConfiguration: TranslationSession.Configuration?
     private static let primaryMarkTools = MarkTool.toolbarOrder
     private static let markColors = [
         "F45C93", "F05A52", "F29A38", "F1CF45",
@@ -31,12 +38,39 @@ struct AnnotationToolbar: View {
         .tint(.white)
         .preferredColorScheme(.dark)
         .animation(.easeOut(duration: 0.12), value: hoveredTitle)
+        .animation(.easeOut(duration: 0.12), value: model.imageTranslationFeedback)
         .onChange(of: model.tool) { _, tool in
             if Self.primaryMarkTools.contains(tool), tool != .picker, !model.isBusy {
                 styleTool = tool
             } else if tool == .pointer || tool == .picker || model.isBusy {
                 styleTool = nil
             }
+        }
+        .onChange(of: model.imageTranslationBatch?.id, initial: true) { _, _ in configureImageTranslation() }
+        .translationTask(imageTranslationConfiguration) { session in
+            guard let batch = model.imageTranslationBatch, batch.hostID == translationHostID else { return }
+            do {
+                let translations = try await AppleImageTranslation.translate(batch.items, with: session)
+                model.completeImageTranslationBatch(batch.id, translations: translations)
+            } catch {
+                model.failImageTranslationBatch(batch.id, error: error)
+            }
+        }
+    }
+
+    private func configureImageTranslation() {
+        guard let batch = model.imageTranslationBatch, batch.hostID == translationHostID else {
+            if imageTranslationConfiguration != nil { imageTranslationConfiguration = nil }
+            return
+        }
+        let source = Locale.Language(identifier: batch.source)
+        let target = Locale.Language(identifier: batch.target)
+        if var configuration = imageTranslationConfiguration,
+           configuration.source == source, configuration.target == target {
+            configuration.invalidate()
+            imageTranslationConfiguration = configuration
+        } else {
+            imageTranslationConfiguration = TranslationSession.Configuration(source: source, target: target)
         }
     }
 
@@ -65,10 +99,7 @@ struct AnnotationToolbar: View {
                 if model.isRecognizing { model.cancelRecognition() }
                 else { model.recognizeInWindow() }
             }.disabled(model.isBusy && !model.isRecognizing)
-            action(model.translationJob != nil ? "取消翻译" : "翻译", symbol: model.translationJob != nil ? "stop.circle" : "character.bubble") {
-                if model.translationJob != nil { model.cancelTranslation() }
-                else { model.translateImage() }
-            }.disabled(model.isBusy && model.translationJob == nil)
+            translateButton
             action("长截图", symbol: "rectangle.expand.vertical") { showsScrollOptions.toggle() }
                 .disabled(model.isBusy && !model.isRecognizing)
                 .popover(isPresented: $showsScrollOptions, arrowEdge: .top) {
@@ -133,6 +164,52 @@ struct AnnotationToolbar: View {
         .disabled(model.isBusy)
         .popover(isPresented: stylePopoverBinding(for: tool), arrowEdge: .bottom) {
             toolStylePanel(tool)
+        }
+    }
+
+    /// 翻译 offers 原图翻译 (the translation painted over the image) and the
+    /// side-by-side text translation window.
+    private var translateButton: some View {
+        let translatingImage = model.isTranslatingImage
+        let translatingText = model.translationJob != nil
+        let showsTranslation = model.imageTranslation?.showsTranslation == true
+        return toolbarButton(translatingImage || translatingText ? "取消翻译" : "翻译") {
+            if translatingImage { model.cancelImageTranslation() }
+            else if translatingText { model.cancelTranslation() }
+            else { showsTranslateOptions.toggle() }
+        } label: {
+            if translatingImage {
+                ProgressView()
+                    .controlSize(.small)
+                    .frame(width: 28, height: 30)
+                    .contentShape(RoundedRectangle(cornerRadius: 6))
+            } else {
+                icon(translatingText ? "stop.circle" : "character.bubble", selected: showsTranslation)
+            }
+        }
+        .disabled(model.isBusy && !translatingImage && !translatingText)
+        .popover(isPresented: $showsTranslateOptions, arrowEdge: .top) { translateOptions }
+    }
+
+    private var translateOptions: some View {
+        CaptureOptionsPanel(title: "翻译") {
+            if let result = model.imageTranslation {
+                CaptureOptionButton(result.showsTranslation ? "显示原图" : "显示译文",
+                                    detail: result.showsTranslation ? "查看翻译前的画面" : "译文覆盖在原文位置",
+                                    symbol: result.showsTranslation ? "photo" : "translate") {
+                    showsTranslateOptions = false
+                    model.setImageTranslationVisible(!result.showsTranslation)
+                }
+            } else {
+                CaptureOptionButton("原图翻译", detail: "译文覆盖在原文位置", symbol: "translate") {
+                    showsTranslateOptions = false
+                    model.translateImageInPlace(hostID: translationHostID)
+                }
+            }
+            CaptureOptionButton("文字翻译", detail: "在窗口中对照原文与译文", symbol: "text.bubble") {
+                showsTranslateOptions = false
+                model.translateImage()
+            }
         }
     }
 
@@ -408,24 +485,40 @@ struct AnnotationToolbar: View {
     /// unreliable inside the full-screen selection overlay, so the title is
     /// rendered by SwiftUI instead.
     @ViewBuilder private var hoverChip: some View {
-        if let hoveredTitle, let frame = hoverFrames[hoveredTitle] {
+        if let message = model.imageTranslationFeedback,
+           let frame = hoverFrames["翻译"] ?? hoverFrames["取消翻译"] {
+            // 原图翻译 results without a window to show them in, such as
+            // "no text found", appear over the translate button.
             GeometryReader { proxy in
-                Text(L(hoveredTitle))
-                    .font(.system(size: 10.5, weight: .medium))
-                    .foregroundStyle(.white)
-                    .lineLimit(1)
-                    .fixedSize()
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(Palette.overlay.opacity(0.97), in: Capsule())
-                    .overlay(Capsule().stroke(.white.opacity(0.14), lineWidth: 1))
-                    .shadow(color: .black.opacity(0.24), radius: 6, y: 2)
+                chip(message)
+                    .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { feedbackWidth = $0 }
+                    .position(x: min(max(feedbackWidth / 2 + 4, frame.midX), proxy.size.width - feedbackWidth / 2 - 4),
+                              y: frame.minY - 22)
+                    .allowsHitTesting(false)
+                    .transition(.opacity.combined(with: .scale(scale: 0.94, anchor: .bottom)))
+            }
+        } else if let hoveredTitle, let frame = hoverFrames[hoveredTitle] {
+            GeometryReader { proxy in
+                chip(L(hoveredTitle))
                     .position(x: min(max(28, frame.midX), proxy.size.width - 28),
                               y: frame.minY - 22)
                     .allowsHitTesting(false)
                     .transition(.opacity.combined(with: .scale(scale: 0.94, anchor: .bottom)))
             }
         }
+    }
+
+    private func chip(_ text: String) -> some View {
+        Text(text)
+            .font(.system(size: 10.5, weight: .medium))
+            .foregroundStyle(.white)
+            .lineLimit(1)
+            .fixedSize()
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(Palette.overlay.opacity(0.97), in: Capsule())
+            .overlay(Capsule().stroke(.white.opacity(0.14), lineWidth: 1))
+            .shadow(color: .black.opacity(0.24), radius: 6, y: 2)
     }
 
     private func toolbarCluster<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
@@ -572,7 +665,7 @@ struct AnnotationToolbar: View {
 
     private func action(_ title: String, text: String, selected: Bool = false,
                         perform: @escaping () -> Void) -> some View {
-        Button(action: perform) {
+        toolbarButton(title, perform: perform) {
             ZStack {
                 if selected {
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -588,23 +681,30 @@ struct AnnotationToolbar: View {
             .foregroundStyle(.white)
             .contentShape(RoundedRectangle(cornerRadius: 6))
         }
-        .buttonStyle(ToolbarActionStyle())
-        .help(L(title))
-        .accessibilityLabel(L(title))
-        .onHover { hoveredTitle = $0 ? title : nil }
-        .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("annotationToolbar")) } action: { hoverFrames[title] = $0 }
     }
 
     private func action(_ title: String, symbol: String, selected: Bool = false,
                         perform: @escaping () -> Void) -> some View {
-        Button(action: perform) {
+        toolbarButton(title, perform: perform) {
             icon(symbol, selected: selected)
         }
-        .buttonStyle(ToolbarActionStyle())
-        .help(L(title))
-        .accessibilityLabel(L(title))
-        .onHover { hoveredTitle = $0 ? title : nil }
-        .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("annotationToolbar")) } action: { hoverFrames[title] = $0 }
+    }
+
+    private func toolbarButton<Label: View>(_ title: String, perform: @escaping () -> Void,
+                                            @ViewBuilder label: () -> Label) -> some View {
+        Button(action: perform, label: label)
+            .buttonStyle(ToolbarActionStyle())
+            .help(L(title))
+            .accessibilityLabel(L(title))
+            .onHover { hoveredTitle = $0 ? title : nil }
+            // The title is part of the value, so a button whose title changes
+            // (翻译 / 取消翻译) also records its frame under the new title.
+            .onGeometryChange(for: TitledFrame.self) {
+                TitledFrame(title: title, frame: $0.frame(in: .named("annotationToolbar")))
+            } action: { hoverFrames[$0.title] = $0.frame }
+            .onChange(of: title) { old, new in
+                if hoveredTitle == old { hoveredTitle = new }
+            }
     }
 
     private func completionAction(_ title: String, symbol: String, prominent: Bool,
@@ -627,6 +727,12 @@ struct AnnotationToolbar: View {
         .help(L(title))
         .accessibilityLabel(L(title))
     }
+}
+
+/// A toolbar button's frame together with the title it was recorded for.
+private struct TitledFrame: Equatable {
+    let title: String
+    let frame: CGRect
 }
 
 private struct PointSizeControl: View {

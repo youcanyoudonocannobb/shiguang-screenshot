@@ -1,5 +1,6 @@
 import AppKit
 import AVFoundation
+import CoreText
 import ImageIO
 
 private struct FeatureFailure: LocalizedError {
@@ -69,6 +70,115 @@ private func keyEvent(_ keyCode: UInt16, modifiers: NSEvent.ModifierFlags = [],
     NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0,
                      windowNumber: 0, context: nil, characters: "", charactersIgnoringModifiers: "",
                      isARepeat: isRepeat, keyCode: keyCode)!
+}
+
+/// Polls on the main actor, so the model's own tasks run in between.
+@MainActor
+private func waitUntil(_ message: String, timeout: Duration = .seconds(5),
+                       _ condition: () -> Bool) async throws {
+    let clock = ContinuousClock()
+    let deadline = clock.now.advanced(by: timeout)
+    while !condition() {
+        guard clock.now < deadline else { throw FeatureFailure(message: message) }
+        try await Task.sleep(for: .milliseconds(5))
+    }
+}
+
+/// 8-bit RGBA pixels, top row first.
+private func rgbaBytes(_ image: CGImage) -> [UInt8] {
+    let width = image.width, height = image.height
+    var bytes = [UInt8](repeating: 0, count: width * height * 4)
+    bytes.withUnsafeMutableBytes { buffer in
+        let context = CGContext(data: buffer.baseAddress, width: width, height: height, bitsPerComponent: 8,
+                                bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
+                                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        context?.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+    }
+    return bytes
+}
+
+/// An opaque 320×120 image with "Hello world" and a red square. Returns the
+/// glyph bounds and the square in Core Graphics pixels (origin bottom left).
+private func translationFixture(background: CGColor, ink: CGColor) -> (image: CGImage, text: CGRect, square: CGRect) {
+    let context = CGContext(data: nil, width: 320, height: 120, bitsPerComponent: 8, bytesPerRow: 0,
+                            space: CGColorSpaceCreateDeviceRGB(),
+                            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+    context.setFillColor(background)
+    context.fill(CGRect(x: 0, y: 0, width: 320, height: 120))
+    let square = CGRect(x: 250, y: 20, width: 40, height: 40)
+    context.setFillColor(CGColor(red: 1, green: 0, blue: 0, alpha: 1))
+    context.fill(square)
+    let font = CTFontCreateWithName("Helvetica" as CFString, 22, nil)
+    let line = CTLineCreateWithAttributedString(NSAttributedString(string: "Hello world", attributes: [
+        NSAttributedString.Key(kCTFontAttributeName as String): font,
+        NSAttributedString.Key(kCTForegroundColorAttributeName as String): ink
+    ]))
+    let origin = CGPoint(x: 20, y: 70)
+    context.textPosition = origin
+    CTLineDraw(line, context)
+    let glyphs = CTLineGetBoundsWithOptions(line, .useGlyphPathBounds).offsetBy(dx: origin.x, dy: origin.y)
+    return (context.makeImage()!, glyphs.integral, square)
+}
+
+/// What 原图翻译 asked the recognizer and Apple Translation for.
+private final class ImageTranslationProbe: @unchecked Sendable {
+    var blocks: [OCRTextBlock] = []
+    var recognizedImages: [CGImage] = []
+    var appleBatches: [ImageTranslationAppleBatch] = []
+}
+
+/// Glyph bounds of one line of text drawn at the origin.
+private func glyphBounds(_ text: String, font: CTFont) -> CGRect {
+    let line = CTLineCreateWithAttributedString(NSAttributedString(string: text, attributes: [
+        NSAttributedString.Key(kCTFontAttributeName as String): font
+    ]))
+    return CTLineGetBoundsWithOptions(line, .useGlyphPathBounds)
+}
+
+/// Dark lines of text on an off-white card, with optional 2 px strokes such as
+/// a red frame or a button border. Returns the image and each line's glyph
+/// bounds in Core Graphics pixels (origin bottom left).
+private func inkFixture(width: Int, height: Int, lines: [(text: String, font: CTFont, origin: CGPoint)],
+                        strokes: [(rect: CGRect, color: CGColor)] = []) -> (image: CGImage, glyphs: [CGRect]) {
+    let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+                            space: CGColorSpaceCreateDeviceRGB(),
+                            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+    context.setFillColor(CGColor(red: 0.98, green: 0.97, blue: 0.95, alpha: 1))
+    context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+    context.setLineWidth(2)
+    for stroke in strokes {
+        context.setStrokeColor(stroke.color)
+        context.stroke(stroke.rect)
+    }
+    let ink = CGColor(red: 0.1, green: 0.16, blue: 0.2, alpha: 1)
+    var glyphs: [CGRect] = []
+    for line in lines {
+        let ctLine = CTLineCreateWithAttributedString(NSAttributedString(string: line.text, attributes: [
+            NSAttributedString.Key(kCTFontAttributeName as String): line.font,
+            NSAttributedString.Key(kCTForegroundColorAttributeName as String): ink
+        ]))
+        context.textPosition = line.origin
+        CTLineDraw(ctLine, context)
+        glyphs.append(CTLineGetBoundsWithOptions(ctLine, .useGlyphPathBounds)
+            .offsetBy(dx: line.origin.x, dy: line.origin.y))
+    }
+    return (context.makeImage()!, glyphs)
+}
+
+/// Bounds of the clearly dark pixels inside a rect, in Core Graphics pixels.
+private func darkBounds(_ image: CGImage, in rect: CGRect) -> CGRect? {
+    let bytes = rgbaBytes(image)
+    let width = image.width, height = image.height
+    var bounds = CGRect.null
+    for y in max(0, Int(rect.minY))..<min(height, Int(rect.maxY.rounded(.up))) {
+        for x in max(0, Int(rect.minX))..<min(width, Int(rect.maxX.rounded(.up))) {
+            let offset = ((height - 1 - y) * width + x) * 4
+            if Int(bytes[offset]) + Int(bytes[offset + 1]) + Int(bytes[offset + 2]) < 360 {
+                bounds = bounds.union(CGRect(x: x, y: y, width: 1, height: 1))
+            }
+        }
+    }
+    return bounds.isNull ? nil : bounds
 }
 
 @main
@@ -2099,6 +2209,458 @@ struct EditorFeatureChecks {
                     "GIF conversion must include every resumed segment")
     }
 
+    static func imageTranslationLayoutAndPlan() async throws {
+        let size = CGSize(width: 1000, height: 500)
+        func block(_ text: String, _ x: CGFloat, _ y: CGFloat, _ width: CGFloat) -> OCRTextBlock {
+            OCRTextBlock(text: text, box: CGRect(x: x / size.width, y: y / size.height,
+                                                 width: width / size.width, height: 20 / size.height))
+        }
+        let segments = ImageTextLayout.segments(from: [
+            block("the next line of the paragraph.", 40, 414, 420),
+            block("This is a long sentence that wraps onto", 40, 440, 600),
+            block("Check for updates", 700, 440, 150),
+            block("Download automatically", 700, 414, 190),
+            block("• First item that is long enough to wrap", 40, 300, 600),
+            block("• Second item", 40, 274, 200),
+            block("Name", 40, 200, 80),
+            block("Status", 500, 200, 100),
+            block("这是一个很长的中文句子需要换行显示在", 40, 120, 380),
+            block("下一行继续。", 40, 94, 120),
+            block("   ", 40, 20, 100)
+        ], imageSize: size)
+        try require(segments.map(\.text) == [
+            "This is a long sentence that wraps onto the next line of the paragraph.",
+            "Check for updates", "Download automatically",
+            "• First item that is long enough to wrap", "• Second item",
+            "Name", "Status",
+            "这是一个很长的中文句子需要换行显示在下一行继续。"
+        ], "Wrapped lines must join while labels, list items and columns stay apart: \(segments.map(\.text))")
+        try require(segments[0].lines.count == 2 && abs(segments[0].bounds.minY - 414) < 0.01 &&
+                    abs(segments[0].bounds.maxX - 640) < 0.01 && !segments[0].centered,
+                    "A paragraph must cover every one of its lines")
+        let centered = ImageTextLayout.segments(from: [
+            block("A centered title that is long enough", 200, 440, 600),
+            block("and its second line", 350, 414, 300)
+        ], imageSize: size)
+        try require(centered.count == 1 && centered[0].centered,
+                    "Centered wrapped lines must stay one centered paragraph")
+        try require(ImageTextLayout.joined(["inter-", "national", "trade"]) == "international trade" &&
+                    ImageTextLayout.startsListItem("1. Item") && ImageTextLayout.startsListItem("(2) Item") &&
+                    !ImageTextLayout.startsListItem("3.14 is pi") && !ImageTextLayout.startsListItem("Apple"),
+                    "Hyphenated words must rejoin, and only real list markers start an item")
+
+        func plainSegments(_ texts: [String]) -> [ImageTextSegment] {
+            texts.map { ImageTextSegment(text: $0, lines: [CGRect(x: 0, y: 0, width: 200, height: 20)]) }
+        }
+        let toChinese = ImageTranslationPlanner.plan(
+            plainSegments(["Check for updates automatically", "Download in the background", "Settings"]),
+            preferredTarget: "zh-Hans")
+        try require(toChinese.target == "zh-Hans" &&
+                    toChinese.groups == [ImageTranslationGroup(source: "en", indices: [0, 1, 2])],
+                    "English must go to the preferred language: \(toChinese)")
+        let toEnglish = ImageTranslationPlanner.plan(plainSegments(["检查更新", "自动下载更新", "设置"]),
+                                                     preferredTarget: "zh-Hans")
+        try require(toEnglish.target == "en" && toEnglish.groups.map(\.indices) == [[0, 1, 2]] &&
+                    toEnglish.groups.first?.source.hasPrefix("zh") == true,
+                    "Chinese must go to English: \(toEnglish)")
+        let partial = ImageTranslationPlanner.plan(
+            plainSegments(["Check for updates automatically", "检查更新", "2026-12-07 42%"]), preferredTarget: "zh-Hans")
+        try require(partial.target == "zh-Hans" &&
+                    partial.groups == [ImageTranslationGroup(source: "en", indices: [0])],
+                    "Text already in the target language and numbers must stay as they are: \(partial)")
+        try require(ImageTranslationPlanner.plan(plainSegments(["2026-12-07", "42%"]), preferredTarget: "zh-Hans").isEmpty,
+                    "An image with only numbers has nothing to translate")
+        try require(ImageTranslationPlanner.script(of: "設定を開く") == .kana &&
+                    ImageTranslationPlanner.script(of: "설정") == .hangul &&
+                    ImageTranslationPlanner.script(of: "42%") == nil,
+                    "Kana, Hangul and digits must be told apart")
+    }
+
+    static func imageTranslationAIBatches() async throws {
+        let items = [ImageTranslationItem(index: 3, text: "Hello\nworld"), ImageTranslationItem(index: 7, text: "Menu")]
+        try require(ImageTranslationAI.prompt(items) == "[[1]] Hello world\n[[2]] Menu",
+                    "Segments must be numbered in order, one line each")
+        let parsed = ImageTranslationAI.parse("[[1]] 你好 世界\n[[2]]: 菜单\n续行\n\n[[ 3 ]] 好")
+        try require(parsed == [1: "你好 世界", 2: "菜单 续行", 3: "好"],
+                    "Markers, stray punctuation and wrapped answers must parse: \(parsed)")
+        let many = (0..<45).map { ImageTranslationItem(index: $0, text: "Item \($0)") }
+        let long = (0..<3).map { ImageTranslationItem(index: $0, text: String(repeating: "a", count: 1_000)) }
+        try require(ImageTranslationAI.chunks(many).map(\.count) == [40, 5] &&
+                    ImageTranslationAI.chunks(long).map(\.count) == [1, 1, 1],
+                    "Requests must stay within the item and character limits")
+
+        let sessionConfiguration = URLSessionConfiguration.ephemeral
+        sessionConfiguration.protocolClasses = [MockAIURLProtocol.self]
+        var bodies: [String] = []
+        MockAIURLProtocol.handler = { request in
+            bodies.append(String(data: requestBodyData(request), encoding: .utf8) ?? "")
+            // The first answer drops segment 2, so it is asked for on its own.
+            let content = bodies.count == 1 ? "[[1]] 检查更新\n[[3]] 菜单" : "自动下载"
+            let data = try! JSONSerialization.data(withJSONObject: [
+                "choices": [["message": ["role": "assistant", "content": content]]]
+            ])
+            return (200, data)
+        }
+        defer { MockAIURLProtocol.handler = nil }
+        let output = try await ImageTranslationAI.translate(
+            [ImageTranslationItem(index: 0, text: "Check for updates"),
+             ImageTranslationItem(index: 1, text: "Download automatically"),
+             ImageTranslationItem(index: 4, text: "Menu")],
+            source: "en", target: "zh-Hans",
+            configuration: AITranslationConfiguration(baseURL: "https://api.example.com/v1", model: "test-model",
+                                                       instructions: "Keep product names"),
+            apiKey: "test-key", service: AITranslationService(session: URLSession(configuration: sessionConfiguration)))
+        try require(output.translations == [0: "检查更新", 1: "自动下载", 4: "菜单"] && output.api == .openAIChat,
+                    "Every segment must come back under its own index: \(output.translations)")
+        try require(bodies.count == 2 && bodies[0].contains("[[1]] Check for updates") &&
+                    bodies[0].contains("[[3]] Menu") && bodies[0].contains("numbered segments") &&
+                    bodies[0].contains("Keep product names"),
+                    "One request must carry the markers, the batch rules and the user's instructions")
+        try require(!bodies[1].contains("[[") && bodies[1].contains("Download automatically"),
+                    "A dropped segment must be asked for on its own, without markers")
+    }
+
+    static func imageTranslationRendererPixels() async throws {
+        let white = CGColor(red: 1, green: 1, blue: 1, alpha: 1)
+        let light = translationFixture(background: white, ink: CGColor(red: 0, green: 0, blue: 0, alpha: 1))
+        let lightColors = try requireValue(
+            ImageTranslationRenderer.colors(in: light.text.insetBy(dx: -3, dy: -3), of: light.image),
+            "Colours must be sampled")
+        try require(lightColors.background.luminance > 0.95 && lightColors.text.luminance < 0.05,
+                    "A light screenshot must get a light cover and dark ink")
+        let dark = translationFixture(background: CGColor(red: 0.12, green: 0.12, blue: 0.13, alpha: 1), ink: white)
+        let darkColors = try requireValue(
+            ImageTranslationRenderer.colors(in: dark.text.insetBy(dx: -3, dy: -3), of: dark.image),
+            "Colours must be sampled")
+        try require(darkColors.background.luminance < 0.05 && darkColors.text.luminance > 0.8,
+                    "A dark screenshot must get a dark cover and light ink")
+
+        let segment = ImageTextSegment(text: "Hello world", lines: [light.text])
+        let output = try requireValue(ImageTranslationRenderer.render(
+            light.image, patches: [ImageTranslationPatch(segment: segment, translation: "你好世界")],
+            language: "zh-Hans"), "The translation must render")
+        try require(output.width == light.image.width && output.height == light.image.height,
+                    "Rendering must keep the pixel size")
+        let before = rgbaBytes(light.image), after = rgbaBytes(output)
+        let width = output.width, height = output.height
+        let nearby = light.text.insetBy(dx: -8, dy: -8)
+        var changedElsewhere = 0, changedInText = 0, inkInText = 0, lightInText = 0, textPixels = 0
+        for y in 0..<height {
+            for x in 0..<width {
+                let offset = ((height - 1 - y) * width + x) * 4
+                let changed = before[offset..<offset + 4] != after[offset..<offset + 4]
+                let point = CGPoint(x: Double(x) + 0.5, y: Double(y) + 0.5)
+                guard nearby.contains(point) else {
+                    if changed { changedElsewhere += 1 }
+                    continue
+                }
+                guard light.text.contains(point) else { continue }
+                textPixels += 1
+                if changed { changedInText += 1 }
+                let sum = Int(after[offset]) + Int(after[offset + 1]) + Int(after[offset + 2])
+                if sum < 200 { inkInText += 1 }
+                if sum > 720 { lightInText += 1 }
+            }
+        }
+        let squareOffset = ((height - 1 - Int(light.square.midY)) * width + Int(light.square.midX)) * 4
+        let squareColor = after[squareOffset..<squareOffset + 3].map(Int.init)
+        try require(changedElsewhere == 0 && squareColor[0] > 200 && squareColor[1] < 80 && squareColor[2] < 80,
+                    "Pixels away from the text, such as the red square, must not change (\(changedElsewhere))")
+        try require(changedInText > 20 && inkInText > 10 && lightInText * 2 > textPixels,
+                    "The original words must be covered with the background and the translation drawn in ink")
+        let untouched = try requireValue(ImageTranslationRenderer.render(light.image, patches: [], language: "en"),
+                                         "An image without patches must still render")
+        try require(rgbaBytes(untouched) == before, "Rendering without patches must not change any pixel")
+    }
+
+    static func imageTranslationInkMetrics() async throws {
+        // The size comes from the glyphs, however tightly or loosely Vision boxed them.
+        let hello = translationFixture(background: CGColor(red: 1, green: 1, blue: 1, alpha: 1),
+                                       ink: CGColor(red: 0, green: 0, blue: 0, alpha: 1))
+        let boxes = [
+            hello.text,
+            CGRect(x: hello.text.minX - 3, y: hello.text.minY - 6,
+                   width: hello.text.width + 6, height: hello.text.height + 16),
+            hello.text.insetBy(dx: 1, dy: 2)
+        ]
+        var ems: [CGFloat] = []
+        for box in boxes {
+            let line = try requireValue(ImageTranslationRenderer.inkLine(box, text: "Hello world", of: hello.image),
+                                        "The glyphs must be found from the box \(box)")
+            ems.append(line.em)
+            try require(abs(line.ink.minX - hello.text.minX) <= 2 && abs(line.ink.maxX - hello.text.maxX) <= 2
+                        && abs(line.ink.minY - hello.text.minY) <= 2 && abs(line.ink.maxY - hello.text.maxY) <= 2,
+                        "The cover must hug the glyphs: \(line.ink) for glyphs \(hello.text)")
+            try require(!line.bold, "Regular Helvetica must not be read as bold")
+        }
+        try require(ems.allSatisfy { abs($0 - 22) <= 2.5 } && (ems.max() ?? 0) - (ems.min() ?? 0) <= 1.5,
+                    "22 px text must measure about 22 px however it is boxed: \(ems)")
+
+        // Weight: regular and bold Helvetica.
+        let regular = CTFontCreateWithName("Helvetica" as CFString, 24, nil)
+        let bold = CTFontCreateCopyWithSymbolicTraits(regular, 24, nil, .traitBold, .traitBold) ?? regular
+        try require(CTFontGetSymbolicTraits(bold).contains(.traitBold), "The fixture needs a bold Helvetica")
+        let weights = inkFixture(width: 320, height: 140, lines: [
+            ("Ocean lookout", regular, CGPoint(x: 20, y: 90)),
+            ("Ocean lookout", bold, CGPoint(x: 20, y: 30))
+        ])
+        let measured = try weights.glyphs.map { glyphs in
+            try requireValue(ImageTranslationRenderer.inkLine(glyphs.insetBy(dx: -3, dy: -4), text: "Ocean lookout",
+                                                              of: weights.image), "Each weight must be measured")
+        }
+        try require(!measured[0].bold && measured[1].bold,
+                    "Bold text must be told from regular text: \(measured.map(\.bold))")
+        try require(measured.allSatisfy { abs($0.em - 24) <= 2.5 }, "24 px text must measure about 24 px: \(measured.map(\.em))")
+
+        // CJK characters reach from below the baseline to near the top of the em.
+        let cjkFont = CTFontCreateUIFontForLanguage(.system, 30, "zh-Hans" as CFString) ?? regular
+        let cjk = inkFixture(width: 240, height: 90, lines: [("海洋瞭望", cjkFont, CGPoint(x: 20, y: 30))])
+        let cjkLine = try requireValue(ImageTranslationRenderer.inkLine(cjk.glyphs[0].insetBy(dx: -3, dy: -4),
+                                                                        text: "海洋瞭望", of: cjk.image),
+                                       "Chinese text must be measured")
+        try require(cjkLine.wide && abs(cjkLine.em - 30) <= 3, "30 px Chinese text must measure about 30 px: \(cjkLine.em)")
+
+        // A red frame around the words stays, even where Vision's box overlaps it.
+        let red = CGColor(red: 0.85, green: 0.25, blue: 0.18, alpha: 1)
+        let frame = CGRect(x: 24, y: 40, width: 260, height: 40)
+        let framed = inkFixture(width: 320, height: 120, lines: [("Ocean lookout", regular, CGPoint(x: 32, y: 52))],
+                                strokes: [(frame, red)])
+        let words = framed.glyphs[0]
+        let looseBox = CGRect(x: words.minX - 4, y: 38, width: words.width + 8, height: words.maxY + 3 - 38)
+        let framedOutput = try requireValue(ImageTranslationRenderer.render(
+            framed.image, patches: [ImageTranslationPatch(
+                segment: ImageTextSegment(text: "Ocean lookout", lines: [looseBox], lineTexts: ["Ocean lookout"]),
+                translation: "海洋瞭望")], language: "zh-Hans"), "The framed label must render")
+        let framedBefore = rgbaBytes(framed.image), framedAfter = rgbaBytes(framedOutput)
+        var borderPixels = 0, changedBorder = 0, changed = 0
+        for offset in stride(from: 0, to: framedBefore.count, by: 4) {
+            if framedBefore[offset..<offset + 4] != framedAfter[offset..<offset + 4] { changed += 1 }
+            guard framedBefore[offset] > 150, framedBefore[offset + 1] < 150, framedBefore[offset + 2] < 130 else { continue }
+            borderPixels += 1
+            if framedBefore[offset..<offset + 4] != framedAfter[offset..<offset + 4] { changedBorder += 1 }
+        }
+        try require(borderPixels > 500 && changedBorder == 0 && changed > 200,
+                    "Only the words may change, never the frame (\(changedBorder) of \(borderPixels) frame pixels changed)")
+
+        // A label centred in a button stays centred; a left-aligned one keeps its left edge.
+        let labelFont = CTFontCreateWithName("Helvetica" as CFString, 20, nil)
+        let button = CGRect(x: 80, y: 30, width: 160, height: 44)
+        let cancel = glyphBounds("Cancel", font: labelFont)
+        let buttonImage = inkFixture(width: 320, height: 110, lines: [
+            ("Cancel", labelFont, CGPoint(x: (button.midX - cancel.midX).rounded(), y: (button.midY - cancel.midY).rounded()))
+        ], strokes: [(button, CGColor(red: 0.55, green: 0.58, blue: 0.62, alpha: 1))])
+        let settings = inkFixture(width: 320, height: 100, lines: [("Settings", labelFont, CGPoint(x: 40, y: 40))])
+        for (fixture, original, translation, centered) in [(buttonImage, "Cancel", "取消", true),
+                                                           (settings, "Settings", "设置", false)] {
+            let glyphs = fixture.glyphs[0]
+            let output = try requireValue(ImageTranslationRenderer.render(
+                fixture.image, patches: [ImageTranslationPatch(
+                    segment: ImageTextSegment(text: original, lines: [glyphs.insetBy(dx: -3, dy: -4)],
+                                              lineTexts: [original]),
+                    translation: translation)], language: "zh-Hans"), "\(original) must render")
+            let region = centered ? button.insetBy(dx: 4, dy: 4) : glyphs.insetBy(dx: -30, dy: -12)
+            let before = try requireValue(darkBounds(fixture.image, in: region), "\(original) must be drawn")
+            let after = try requireValue(darkBounds(output, in: region), "\(translation) must be drawn")
+            if centered {
+                try require(abs(after.midX - before.midX) <= 3 && abs(after.midY - before.midY) <= 3,
+                            "A centred label must stay centred: \(after) for \(before)")
+            } else {
+                try require(abs(after.minX - before.minX) <= 3 && abs(after.midY - before.midY) <= 3,
+                            "A left-aligned label must keep its left edge: \(after) for \(before)")
+            }
+        }
+
+        // How far letters reach, in ems.
+        let ocean = try requireValue(ImageTranslationRenderer.reach(of: "Ocean"), "Letters must have a reach")
+        let lower = try requireValue(ImageTranslationRenderer.reach(of: "mmm"), "Letters must have a reach")
+        let descending = try requireValue(ImageTranslationRenderer.reach(of: "gap"), "Letters must have a reach")
+        let chinese = try requireValue(ImageTranslationRenderer.reach(of: "你好"), "Characters must have a reach")
+        try require(ocean.top == 0.72 && ocean.bottom == 0 && !ocean.wide && lower.top == 0.52
+                    && descending.bottom == 0.19 && chinese.wide && ImageTranslationRenderer.reach(of: "...") == nil,
+                    "Reach must follow capitals, x-height, descenders and CJK")
+    }
+
+    static func imageTranslationRowStyles() async throws {
+        func helvetica(_ size: CGFloat) -> CTFont { CTFontCreateWithName("Helvetica" as CFString, size, nil) }
+        let bold = CTFontCreateCopyWithSymbolicTraits(helvetica(22), 22, nil, .traitBold, .traitBold) ?? helvetica(22)
+        let lines: [(text: String, font: CTFont, origin: CGPoint)] = [
+            // A header row whose cells measure slightly differently.
+            ("Waypoint", helvetica(20), CGPoint(x: 20, y: 110)),
+            ("Distance", helvetica(21), CGPoint(x: 200, y: 110)),
+            ("Note", helvetica(22), CGPoint(x: 380, y: 110)),
+            // A body row with a bold first column.
+            ("North gate", bold, CGPoint(x: 20, y: 40)),
+            ("0.0 km", helvetica(22), CGPoint(x: 200, y: 40)),
+            ("Trailhead", helvetica(22), CGPoint(x: 380, y: 40)),
+            // A much larger label on the header's baseline.
+            ("Total", helvetica(32), CGPoint(x: 520, y: 110))
+        ]
+        let fixture = inkFixture(width: 640, height: 170, lines: lines)
+        let segments = zip(lines, fixture.glyphs).map { line, glyphs in
+            ImageTextSegment(text: line.text, lines: [glyphs.insetBy(dx: -3, dy: -4)], lineTexts: [line.text])
+        }
+        let styles = try ImageTranslationRenderer.styles(of: segments, in: fixture.image).map {
+            try requireValue($0, "Every label must be measured")
+        }
+        try require(styles[0].em == styles[1].em && styles[1].em == styles[2].em && abs(styles[0].em - 21) <= 2
+                    && !styles[0].bold && !styles[1].bold && !styles[2].bold,
+                    "Cells of one row must share one size: \(styles.map(\.em))")
+        try require(styles[3].bold && !styles[4].bold && !styles[5].bold && styles[4].em == styles[5].em,
+                    "A bold column must stay bold beside regular cells: \(styles.map(\.bold))")
+        try require(abs(styles[6].em - 32) <= 3, "A larger label must keep its own size: \(styles[6].em)")
+    }
+
+    static func imageTranslationEditorFlow() async throws {
+        let suite = "Shiguang.ImageTranslationChecks.\(UUID())"
+        let defaults = UserDefaults(suiteName: suite)!
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { defaults.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: folder) }
+        defaults.set(false, forKey: "autoOCR.v2")
+        let probe = ImageTranslationProbe()
+        let english = [OCRTextBlock(text: "Check for updates", box: CGRect(x: 0.1, y: 0.55, width: 0.6, height: 0.2))]
+        probe.blocks = english
+        let model = AppModel(historyDirectory: folder, preferences: defaults, recognizeTextBlocks: { image in
+            probe.recognizedImages.append(image)
+            return probe.blocks
+        })
+        let host = UUID()
+
+        // Languages that are not installed go to the toolbar that started the
+        // run, whose session can show the system download prompt.
+        model.translateInstalledAppleBatch = { _ in nil }
+        model.acceptImage(sample(), title: "Translate")
+        let original = try requireValue(model.image, "The draft must have an image")
+        model.translateImageInPlace(hostID: host)
+        try require(model.isTranslatingImage && model.activity == AppModel.imageTranslationActivity,
+                    "原图翻译 must show progress while it runs")
+        try await waitUntil("Uninstalled languages must reach the toolbar") { model.imageTranslationBatch != nil }
+        let batch = try requireValue(model.imageTranslationBatch, "The batch must be published")
+        try require(batch.hostID == host && batch.source == "en" && batch.target == "zh-Hans" &&
+                    batch.items.map(\.text) == ["Check for updates"],
+                    "English must be sent as one Simplified Chinese batch: \(batch)")
+        model.completeImageTranslationBatch(UUID(), translations: [0: "旧结果"])
+        try require(model.imageTranslationBatch?.id == batch.id, "A result for another batch must be ignored")
+        model.completeImageTranslationBatch(batch.id, translations: [0: "检查更新"])
+        try await waitUntil("The translated image must replace the draft") { !model.isTranslatingImage }
+        let result = try requireValue(model.imageTranslation, "The translation must be kept with the original")
+        try require(result.original === original && result.showsTranslation &&
+                    model.image === result.translated && model.draftImage === result.translated &&
+                    model.activity == nil && model.imageTranslationFeedback == nil,
+                    "The draft must show the translated image and keep the original")
+        try require(result.translated.pngData != original.pngData, "The translation must be painted into the image")
+        try require(model.sourceText == "Check for updates" && model.translatedText == "检查更新" &&
+                    model.sourceLanguage == "en" && model.targetLanguage == "zh-Hans",
+                    "The recognized and translated text must stay with the capture")
+        model.setImageTranslationVisible(false)
+        try require(model.image === original && model.draftImage === original &&
+                    model.imageTranslation?.showsTranslation == false, "显示原图 must bring back the original")
+        model.translateImageInPlace(hostID: host)
+        try require(!model.isTranslatingImage && model.image === result.translated &&
+                    model.draftImage === result.translated, "Translating again must reuse the result")
+        var copied: NSImage?
+        model.publishImage = { copied = $0 }
+        model.confirmDraft()
+        try require(copied?.pngData == ImageRenderer.render(result.translated, marks: []).pngData,
+                    "✅ must copy the translated image")
+
+        model.acceptImage(sample(), title: "Cancel")
+        let pending = try requireValue(model.image, "The draft must have an image")
+        try require(model.imageTranslation == nil, "A new capture must drop the previous translation")
+        model.translateImageInPlace(hostID: host)
+        try await waitUntil("The run must wait for the toolbar") { model.imageTranslationBatch != nil }
+        model.cancelImageTranslation()
+        try require(!model.isTranslatingImage && model.imageTranslationBatch == nil && model.activity == nil &&
+                    model.imageTranslation == nil && model.image === pending,
+                    "Cancel must stop the run and leave the draft unchanged")
+        try await Task.sleep(for: .milliseconds(30))
+        try require(model.imageTranslationFeedback == nil && model.errorMessage == nil, "Cancelling must be silent")
+        model.translateImageInPlace(hostID: host)
+        try await waitUntil("The run must wait for the toolbar") { model.imageTranslationBatch != nil }
+        model.discardDraft()
+        try require(!model.isTranslatingImage && model.imageTranslationBatch == nil && model.activity == nil &&
+                    model.image == nil, "Esc must stop the run together with the draft")
+
+        // Installed languages are translated straight away.
+        model.translateInstalledAppleBatch = { batch in
+            probe.appleBatches.append(batch)
+            return Dictionary(uniqueKeysWithValues: batch.items.map { ($0.index, "检查更新") })
+        }
+        model.acceptImage(sample(), title: "Installed", inlineRect: CGRect(x: 0, y: 0, width: 200, height: 100))
+        model.translateImageInPlace(hostID: host)
+        try await waitUntil("Installed languages must not need the toolbar") { !model.isTranslatingImage }
+        try require(model.imageTranslation != nil && probe.appleBatches.count == 1 &&
+                    model.imageTranslationBatch == nil, "Installed languages must be translated directly")
+        model.updateCaptureRegion(sample(), rect: CGRect(x: 10, y: 10, width: 200, height: 100)) { $0 }
+        try require(model.imageTranslation == nil, "Changing the selection must drop the old translation")
+
+        // Mosaic keeps hiding its area from recognition; the marks stay editable.
+        model.acceptImage(sample(pattern: true), title: "Private")
+        let mosaic = Mark(tool: .mosaic, points: [UnitPoint(x: 0, y: 0), UnitPoint(x: 1, y: 1)], colorHex: "000000")
+        model.addMark(mosaic)
+        let clean = try requireValue(model.image?.cgImageValue, "The draft must have pixels")
+        model.translateImageInPlace(hostID: host)
+        try await waitUntil("Recognition must finish") { !model.isTranslatingImage }
+        let recognized = try requireValue(probe.recognizedImages.last, "Recognition must run")
+        try require(rgbaBytes(recognized) != rgbaBytes(clean) && model.marks == [mosaic] &&
+                    model.imageTranslation != nil,
+                    "Mosaic must hide its area from recognition and stay an editable mark")
+
+        // A failed direct session falls back to the toolbar; a failed batch is reported.
+        model.translateInstalledAppleBatch = { _ in throw URLError(.cannotLoadFromNetwork) }
+        model.acceptImage(sample(), title: "Fallback")
+        model.translateImageInPlace(hostID: host)
+        try await waitUntil("A failed direct session must fall back to the toolbar") {
+            model.imageTranslationBatch != nil
+        }
+        model.failImageTranslationBatch(try requireValue(model.imageTranslationBatch?.id, "Batch"),
+                                        error: URLError(.notConnectedToInternet))
+        try await waitUntil("A failed batch must end the run") { !model.isTranslatingImage }
+        try require(model.imageTranslation == nil && model.activity == nil &&
+                    model.imageTranslationFeedback?.hasPrefix(L("原图翻译失败")) == true,
+                    "A failure must be reported over the translate button")
+
+        let numbers = [OCRTextBlock(text: "2026-12-07 42%", box: CGRect(x: 0.1, y: 0.4, width: 0.5, height: 0.2))]
+        for (blocks, message) in [([OCRTextBlock](), L("没有识别到文字")), (numbers, L("图片中的文字无需翻译"))] {
+            probe.blocks = blocks
+            model.acceptImage(sample(), title: "Feedback")
+            model.translateImageInPlace(hostID: host)
+            try await waitUntil("Recognition must finish") { !model.isTranslatingImage }
+            try require(model.imageTranslation == nil && model.activity == nil &&
+                        model.imageTranslationFeedback == message, "\(message) must appear over the button")
+        }
+
+        // AI translation needs a usable service, then sends one request.
+        let sessionConfiguration = URLSessionConfiguration.ephemeral
+        sessionConfiguration.protocolClasses = [MockAIURLProtocol.self]
+        var bodies: [String] = []
+        MockAIURLProtocol.handler = { request in
+            bodies.append(String(data: requestBodyData(request), encoding: .utf8) ?? "")
+            let data = try! JSONSerialization.data(withJSONObject: [
+                "choices": [["message": ["role": "assistant", "content": "[[1]] 检查更新\n[[2]] 自动下载"]]]
+            ])
+            return (200, data)
+        }
+        defer { MockAIURLProtocol.handler = nil }
+        model.translationProvider = .ai
+        model.applyImportedAIConfiguration(api: .openAIChat, baseURL: "https://api.example.com/v1",
+                                           model: "test-model", instructions: "")
+        model.acceptImage(sample(), title: "AI")
+        model.translateImageInPlace(hostID: host)
+        try require(!model.isTranslatingImage && model.imageTranslationFeedback == L("请先填写 AI 服务的 API Key。"),
+                    "AI translation without a key must ask for one instead of starting")
+        model.applyLocalAIConfiguration(LocalAIConfiguration(api: .openAIChat, baseURL: "http://127.0.0.1:8765/v1",
+                                                             model: "test-model", key: ""), from: .magpie)
+        model.imageTranslationService = AITranslationService(session: URLSession(configuration: sessionConfiguration))
+        probe.blocks = english + [OCRTextBlock(text: "Download automatically",
+                                               box: CGRect(x: 0.1, y: 0.2, width: 0.7, height: 0.2))]
+        model.translateImageInPlace(hostID: host)
+        try await waitUntil("AI 原图翻译 must finish") { !model.isTranslatingImage }
+        try require(bodies.count == 1 && bodies[0].contains("[[2]] Download automatically") &&
+                    model.imageTranslation != nil && model.translatedText == "检查更新\n自动下载" &&
+                    model.imageTranslationBatch == nil,
+                    "AI must translate every paragraph in one request: \(bodies.count) \(model.translatedText)")
+    }
+
     static func main() async {
         var checks: [(String, () async throws -> Void)] = [
             ("legacy_history_and_text_roundtrip", legacyMarks),
@@ -2140,6 +2702,12 @@ struct EditorFeatureChecks {
             ("ai_protocol_auto_fallback", aiProtocolAutoFallback),
             ("ai_translation_server_error", aiTranslationErrors),
             ("ai_protocol_compatibility", aiProtocolCompatibility),
+            ("image_translation_layout_and_language_plan", imageTranslationLayoutAndPlan),
+            ("image_translation_ai_batches", imageTranslationAIBatches),
+            ("image_translation_renderer_pixels", imageTranslationRendererPixels),
+            ("image_translation_ink_metrics", imageTranslationInkMetrics),
+            ("image_translation_row_styles", imageTranslationRowStyles),
+            ("image_translation_editor_flow", imageTranslationEditorFlow),
             ("toolbox_encoding_and_decoding", toolboxEncodingAndDecoding),
             ("launcher_codec_commands", launcherCodecCommands),
             ("variable_names_and_random_test_data", textToolboxGeneration)

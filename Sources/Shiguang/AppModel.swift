@@ -24,7 +24,15 @@ struct OCRTimingPolicy {
 final class AppModel: ObservableObject {
     @Published var records: [CaptureRecord] = []
     @Published var selectedID: UUID?
-    @Published var image: NSImage?
+    @Published var image: NSImage? {
+        // Any other image (a new capture, a history item, an adjusted
+        // selection) drops the in-place translation of the previous one.
+        didSet {
+            if let result = imageTranslation, image !== result.original, image !== result.translated {
+                imageTranslation = nil
+            }
+        }
+    }
     @Published var sourceText = ""
     @Published var translatedText = ""
     @Published var sourceLanguage = "auto"
@@ -149,6 +157,18 @@ final class AppModel: ObservableObject {
     @Published var ocrMode: OCRMode = .text
     @Published var ocrTable: OCRTable?
     @Published var ocrFormula = ""
+    /// 原图翻译: the translated copy of `image`, while it exists.
+    @Published private(set) var imageTranslation: ImageTranslationResult?
+    /// Segments waiting for the toolbar's Apple Translation session.
+    @Published private(set) var imageTranslationBatch: ImageTranslationAppleBatch?
+    /// A short message shown over the translate button after a run.
+    @Published private(set) var imageTranslationFeedback: String?
+    @Published private(set) var isTranslatingImage = false
+    var imageTranslationService = AITranslationService()
+    /// Translates with installed Apple languages without a view; nil sends
+    /// the batch to the toolbar, which can also offer a language download.
+    var translateInstalledAppleBatch: (ImageTranslationAppleBatch) async throws -> [Int: String]? =
+        AppleImageTranslation.translateIfInstalled
     var finishPendingAnnotation: (() -> Void)?
     private(set) var captureRect: CGRect?
     @Published var autoOCR: Bool {
@@ -245,11 +265,17 @@ final class AppModel: ObservableObject {
     private(set) var store: HistoryStore?
     private let preferences: UserDefaults
     private let recognizeImage: (CGImage) async throws -> String
+    private let recognizeTextBlocks: (CGImage) async throws -> [OCRTextBlock]
     private let ocrTiming: OCRTimingPolicy
     private var hasCompletedOCR = false
     private var ocrTask: Task<Void, Never>?
     private var ocrWatchdog: Task<Void, Never>?
     private var ocrID: UUID?
+    private var imageTranslationRunID: UUID?
+    private var imageTranslationTask: Task<Void, Never>?
+    private var imageTranslationWatchdog: Task<Void, Never>?
+    private var imageTranslationContinuation: CheckedContinuation<[Int: String], Error>?
+    private var imageTranslationFeedbackTask: Task<Void, Never>?
     private var translationWatchdog: Task<Void, Never>?
     private var aiTranslationTask: Task<Void, Never>?
     private var aiTestTask: Task<Void, Never>?
@@ -288,10 +314,12 @@ final class AppModel: ObservableObject {
     init(historyDirectory: URL? = nil, permission: ScreenCapturePermission = ScreenCapturePermission(),
          preferences: UserDefaults = .standard,
          recognizeImage: @escaping (CGImage) async throws -> String = OCRService.recognize,
-         ocrTiming: OCRTimingPolicy = OCRTimingPolicy()) {
+         ocrTiming: OCRTimingPolicy = OCRTimingPolicy(),
+         recognizeTextBlocks: @escaping (CGImage) async throws -> [OCRTextBlock] = OCRTools.blocks(in:)) {
         self.preferences = preferences
         localAISource = preferences.string(forKey: Self.aiSourceKey).flatMap(LocalAISource.init(rawValue:))
         self.recognizeImage = recognizeImage
+        self.recognizeTextBlocks = recognizeTextBlocks
         self.ocrTiming = ocrTiming
         let initialTranslationProvider: TranslationProvider
         if preferences.bool(forKey: "translationProvider.defaultApple.v1") {
@@ -685,6 +713,7 @@ final class AppModel: ObservableObject {
                      inlineRect: NSRect? = nil, presentEditor: Bool = true) {
         if isRecognizing { cancelRecognition() }
         if translationJob != nil { cancelTranslation() }
+        stopImageTranslation()
         activity = nil
         errorMessage = nil
         if inlineRect != nil { screenPermission.captureSucceeded() }
@@ -776,7 +805,10 @@ final class AppModel: ObservableObject {
 
     func confirmDraft() {
         finishPendingAnnotation?()
-        guard draftImage != nil, let output = renderedImage() else { return }
+        guard draftImage != nil else { return }
+        // ✅ during 原图翻译 keeps the image as it is now.
+        stopImageTranslation()
+        guard let output = renderedImage() else { return }
         do { try publishImage(output) }
         catch { errorMessage = "复制失败：\(error.localizedDescription)"; return }
         acceptDraft()
@@ -793,6 +825,7 @@ final class AppModel: ObservableObject {
         guard draftImage != nil || image != nil else { return }
         if isRecognizing { cancelRecognition() }
         if translationJob != nil { cancelTranslation() }
+        stopImageTranslation()
         // Hide both hosts before clearing the image so cancellation cannot expose a text editor.
         hideEditor?()
         closeCaptureOverlay?()
@@ -884,6 +917,7 @@ final class AppModel: ObservableObject {
     func closeEditor() {
         if isRecognizing { cancelRecognition() }
         if translationJob != nil { cancelTranslation() }
+        stopImageTranslation()
         if draftImage != nil {
             discardDraft()
             return
@@ -907,6 +941,7 @@ final class AppModel: ObservableObject {
     func recognizeInWindow() {
         guard !isBusy, image != nil else { return }
         finishPendingAnnotation?()
+        restoreOriginalImage()
         presentTextWorkspace(.recognition)
         runOCR(mode: ocrMode, thenTranslate: false)
     }
@@ -921,12 +956,258 @@ final class AppModel: ObservableObject {
     func translateImage() {
         guard !isBusy else { return }
         finishPendingAnnotation?()
+        restoreOriginalImage()
         presentTextWorkspace(.text)
         if sourceText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             recognize(thenTranslate: true)
         } else {
             requestTranslation()
         }
+    }
+
+    // MARK: 原图翻译
+
+    static let imageTranslationActivity = "正在原图翻译…"
+
+    /// Recognizes the text, translates each paragraph and paints the
+    /// translation over the original. The original stays available through
+    /// `setImageTranslationVisible(_:)`.
+    func translateImageInPlace(hostID: UUID) {
+        if imageTranslation != nil {
+            setImageTranslationVisible(true)
+            return
+        }
+        guard !isBusy, editorMode == .annotation, let base = image, let baseImage = base.cgImageValue else { return }
+        finishPendingAnnotation?()
+        let provider = translationProvider
+        let configuration = aiConfiguration
+        let apiKey = aiAPIKey
+        if provider == .ai {
+            guard configuration.isConfigured else {
+                showImageTranslationFeedback(L("请先配置 AI 翻译服务。"))
+                return
+            }
+            guard aiReady else {
+                showImageTranslationFeedback(L("请先填写 AI 服务的 API Key。"))
+                return
+            }
+        }
+        // Mosaic and redaction keep hiding what they cover. The translation
+        // is painted on the clean image, so the other marks stay on top.
+        let privacyMarks = marks.filter { $0.tool == .mosaic || $0.tool == .redact }
+        let recognitionImage = privacyMarks.isEmpty ? baseImage
+            : ImageRenderer.render(base, marks: privacyMarks).cgImageValue ?? baseImage
+        let runID = UUID()
+        imageTranslationRunID = runID
+        isTranslatingImage = true
+        clearImageTranslationFeedback()
+        activity = Self.imageTranslationActivity
+        let preferredTarget = defaultTargetLanguage
+        imageTranslationTask = Task { [weak self] in
+            await self?.runImageTranslation(runID: runID, hostID: hostID, base: base, baseImage: baseImage,
+                                            recognitionImage: recognitionImage, provider: provider,
+                                            preferredTarget: preferredTarget, configuration: configuration,
+                                            apiKey: apiKey)
+        }
+        imageTranslationWatchdog = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(180)) } catch { return }
+            guard let self, self.imageTranslationRunID == runID else { return }
+            self.endImageTranslationRun(runID, feedback: L("原图翻译等待超时"))
+        }
+    }
+
+    func setImageTranslationVisible(_ visible: Bool) {
+        guard var result = imageTranslation, !isBusy, result.showsTranslation != visible else { return }
+        finishPendingAnnotation?()
+        result.showsTranslation = visible
+        let shown = visible ? result.translated : result.original
+        let isDraft = draftImage != nil
+        imageTranslation = result
+        image = shown
+        if isDraft { draftImage = shown }
+    }
+
+    func cancelImageTranslation() {
+        guard isTranslatingImage else { return }
+        clearImageTranslationRun(cancel: true)
+    }
+
+    /// Called by the toolbar's Apple Translation session.
+    func completeImageTranslationBatch(_ id: UUID, translations: [Int: String]) {
+        guard imageTranslationBatch?.id == id, let continuation = imageTranslationContinuation else { return }
+        imageTranslationBatch = nil
+        imageTranslationContinuation = nil
+        continuation.resume(returning: translations)
+    }
+
+    func failImageTranslationBatch(_ id: UUID, error: Error) {
+        guard imageTranslationBatch?.id == id, let continuation = imageTranslationContinuation else { return }
+        imageTranslationBatch = nil
+        imageTranslationContinuation = nil
+        continuation.resume(throwing: error)
+    }
+
+    private func runImageTranslation(runID: UUID, hostID: UUID, base: NSImage, baseImage: CGImage,
+                                     recognitionImage: CGImage, provider: TranslationProvider,
+                                     preferredTarget: String, configuration: AITranslationConfiguration,
+                                     apiKey: String) async {
+        do {
+            let blocks = try await recognizeTextBlocks(recognitionImage)
+            try ensureImageTranslationRun(runID)
+            let segments = ImageTextLayout.segments(
+                from: blocks, imageSize: CGSize(width: baseImage.width, height: baseImage.height))
+            guard !segments.isEmpty else {
+                endImageTranslationRun(runID, feedback: L("没有识别到文字"))
+                return
+            }
+            let plan = ImageTranslationPlanner.plan(segments, preferredTarget: preferredTarget)
+            guard !plan.isEmpty else {
+                endImageTranslationRun(runID, feedback: L("图片中的文字无需翻译"))
+                return
+            }
+            var translations: [Int: String] = [:]
+            if provider == .ai {
+                let items = plan.groups.flatMap(\.indices).sorted()
+                    .map { ImageTranslationItem(index: $0, text: segments[$0].text) }
+                let output = try await ImageTranslationAI.translate(
+                    items, source: plan.groups.count == 1 ? plan.groups[0].source : "auto", target: plan.target,
+                    configuration: configuration, apiKey: apiKey, service: imageTranslationService)
+                try ensureImageTranslationRun(runID)
+                applyDetectedAIAPI(output.api)
+                translations = output.translations
+            } else {
+                // Apple Translation takes one source language per session.
+                var failure: Error?
+                for group in plan.groups {
+                    let batch = ImageTranslationAppleBatch(
+                        hostID: hostID, source: group.source, target: plan.target,
+                        items: group.indices.map { ImageTranslationItem(index: $0, text: segments[$0].text) })
+                    do {
+                        translations.merge(try await translateAppleBatch(batch, runID: runID)) { $1 }
+                    } catch {
+                        try ensureImageTranslationRun(runID)
+                        if error is CancellationError { throw error }
+                        failure = error
+                    }
+                }
+                if translations.isEmpty, let failure { throw failure }
+            }
+            let patches = translations.keys.sorted().compactMap { index -> ImageTranslationPatch? in
+                guard segments.indices.contains(index),
+                      let text = translations[index]?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !text.isEmpty, text != segments[index].text else { return nil }
+                return ImageTranslationPatch(segment: segments[index], translation: text)
+            }
+            guard !patches.isEmpty else { throw ImageTranslationFailure.noTranslation }
+            let language = plan.target
+            let rendered = await Task.detached(priority: .userInitiated) {
+                ImageTranslationRenderer.render(baseImage, patches: patches, language: language)
+            }.value
+            try ensureImageTranslationRun(runID)
+            guard let rendered else { throw ImageTranslationFailure.render }
+            guard image === base else {
+                endImageTranslationRun(runID, feedback: nil)
+                return
+            }
+            let translated = NSImage(cgImage: rendered, size: base.size)
+            let isDraft = draftImage != nil
+            endImageTranslationRun(runID, feedback: nil)
+            // Store the result before swapping the image so didSet keeps it.
+            imageTranslation = ImageTranslationResult(original: base, translated: translated)
+            image = translated
+            if isDraft { draftImage = translated }
+            sourceText = segments.map(\.text).joined(separator: "\n")
+            translatedText = segments.indices.map { translations[$0] ?? segments[$0].text }
+                .joined(separator: "\n")
+            sourceLanguage = plan.primarySource
+            targetLanguage = plan.target
+            persistCurrent()
+        } catch {
+            guard imageTranslationRunID == runID else { return }
+            endImageTranslationRun(runID, feedback: Self.imageTranslationMessage(for: error))
+        }
+    }
+
+    private func translateAppleBatch(_ batch: ImageTranslationAppleBatch, runID: UUID) async throws -> [Int: String] {
+        do {
+            if let translations = try await translateInstalledAppleBatch(batch) { return translations }
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            // Let the toolbar's session try; it can also offer a download.
+        }
+        try ensureImageTranslationRun(runID)
+        return try await withCheckedThrowingContinuation { continuation in
+            imageTranslationContinuation = continuation
+            imageTranslationBatch = batch
+        }
+    }
+
+    private func ensureImageTranslationRun(_ runID: UUID) throws {
+        guard imageTranslationRunID == runID else { throw CancellationError() }
+    }
+
+    private func endImageTranslationRun(_ runID: UUID, feedback: String?) {
+        guard imageTranslationRunID == runID else { return }
+        clearImageTranslationRun(cancel: false)
+        if let feedback { showImageTranslationFeedback(feedback) }
+    }
+
+    /// Ends the run; `cancel` also stops the work still in flight.
+    private func clearImageTranslationRun(cancel: Bool) {
+        guard imageTranslationRunID != nil else { return }
+        imageTranslationRunID = nil
+        isTranslatingImage = false
+        if cancel { imageTranslationTask?.cancel() }
+        imageTranslationTask = nil
+        imageTranslationWatchdog?.cancel()
+        imageTranslationWatchdog = nil
+        imageTranslationBatch = nil
+        if let continuation = imageTranslationContinuation {
+            imageTranslationContinuation = nil
+            continuation.resume(throwing: CancellationError())
+        }
+        if activity == Self.imageTranslationActivity { activity = nil }
+    }
+
+    /// Stops a run and its message when the image or editor goes away.
+    private func stopImageTranslation() {
+        clearImageTranslationRun(cancel: true)
+        clearImageTranslationFeedback()
+    }
+
+    /// Text recognition and text translation read the original image.
+    private func restoreOriginalImage() {
+        guard let result = imageTranslation else { return }
+        let isDraft = draftImage != nil
+        imageTranslation = nil
+        if image === result.translated { image = result.original }
+        if isDraft, draftImage === result.translated { draftImage = result.original }
+    }
+
+    private func showImageTranslationFeedback(_ message: String) {
+        imageTranslationFeedbackTask?.cancel()
+        imageTranslationFeedback = message
+        imageTranslationFeedbackTask = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(3.5)) } catch { return }
+            self?.imageTranslationFeedback = nil
+        }
+    }
+
+    private func clearImageTranslationFeedback() {
+        imageTranslationFeedbackTask?.cancel()
+        imageTranslationFeedbackTask = nil
+        if imageTranslationFeedback != nil { imageTranslationFeedback = nil }
+    }
+
+    private static func imageTranslationMessage(for error: Error) -> String? {
+        if error is CancellationError { return nil }
+        let cocoaError = error as NSError
+        if cocoaError.domain == NSCocoaErrorDomain && cocoaError.code == NSUserCancelledError { return nil }
+        if let failure = error as? ImageTranslationFailure { return failure.localizedDescription }
+        // The message is one line over the toolbar.
+        let message = L("原图翻译失败") + "：" + error.localizedDescription
+        return message.count > 100 ? String(message.prefix(99)) + "…" : message
     }
 
     func resetViewport() {
@@ -943,8 +1224,9 @@ final class AppModel: ObservableObject {
     }
 
     func capture(translate: Bool = false) {
-        guard !isBusy || isRecognizing else { return }
+        guard !isBusy || isRecognizing || isTranslatingImage else { return }
         if isRecognizing { cancelRecognition() }
+        stopImageTranslation()
         // Legacy preflight can report false even when the System Settings switch is on.
         // Let ScreenCaptureKit attempt the user-requested capture and report actual denial.
         // Preserve the current document until a new capture succeeds.
@@ -1491,6 +1773,7 @@ final class AppModel: ObservableObject {
 
     func requestPin() {
         finishPendingAnnotation?()
+        stopImageTranslation()
         guard let output = renderedImage(), let pinImage else { return }
         // Read the on-screen area before discarding the draft clears it.
         let pinRect = draftImage != nil ? captureRect : nil
