@@ -926,6 +926,23 @@ struct EditorFeatureChecks {
                     "A shortcut must contain exactly one letter key")
     }
 
+    static func ocrCopyClosesAfterSuccess() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let model = AppModel(historyDirectory: folder)
+        var events: [String] = []
+        model.hideEditor = { events.append("close") }
+        model.sourceText = "识别结果"
+        model.publishText = { _ in throw LocalError.storage("fixture") }
+        model.copyText(model.sourceText, closeAfterCopy: true)
+        try require(events.isEmpty && model.errorMessage != nil && model.sourceText == "识别结果",
+                    "A failed OCR copy must preserve the open result for retry")
+        model.publishText = { events.append($0) }
+        model.copyText("", closeAfterCopy: true)
+        model.copyText(model.sourceText, closeAfterCopy: true)
+        try require(events == ["识别结果", "close"], "Only close after writing a nonempty OCR result")
+    }
+
     static func selectedTextTranslation() async throws {
         try require(SelectedTextReader.selectedSubstring("🟢选中词 / rest", range: .init(location: 2, length: 3)) == "选中词" &&
                     SelectedTextReader.selectedSubstring("word", range: .init(location: 1, length: .max)) == nil,
@@ -2116,6 +2133,7 @@ struct EditorFeatureChecks {
             ("unsaved_recording_survives_relaunch", recordingDraftRecovery),
             ("manual_hotkey_input_parser", manualHotkeyInput),
             ("selected_text_translation", selectedTextTranslation),
+            ("ocr_copy_closes_after_success", ocrCopyClosesAfterSuccess),
             ("ai_translation_request_contract", aiTranslationRequests),
             ("ai_model_discovery", aiModelDiscovery),
             ("local_ai_settings", localAISettings),

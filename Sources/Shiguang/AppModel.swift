@@ -1455,9 +1455,13 @@ final class AppModel: ObservableObject {
         catch { errorMessage = "复制失败：\(error.localizedDescription)" }
     }
 
-    func copyText(_ text: String) {
+    func copyText(_ text: String, closeAfterCopy: Bool = false) {
         guard !text.isEmpty else { return }
-        do { try publishText(text); notice = "已复制文字" }
+        do {
+            try publishText(text)
+            if closeAfterCopy { closeEditor() }
+            else { notice = "已复制文字" }
+        }
         catch { errorMessage = "复制失败：\(error.localizedDescription)" }
     }
 

@@ -3,7 +3,7 @@ import SwiftUI
 
 struct OCRWorkspaceView: View {
     @ObservedObject var model: AppModel
-    @StoredState private var copiedHint: String?
+    @StoredState private var exportHint: String?
 
     private var mode: OCRMode { model.ocrMode }
 
@@ -211,21 +211,21 @@ struct OCRWorkspaceView: View {
             Button { model.clearDocument() } label: { Label("清空", systemImage: "xmark") }
                 .disabled(model.image == nil)
             Spacer(minLength: 8)
-            if let copiedHint {
-                Text(copiedHint).font(.system(size: 10)).foregroundStyle(Palette.success)
+            if let exportHint {
+                Text(exportHint).font(.system(size: 10)).foregroundStyle(Palette.success)
             }
             switch mode {
             case .text:
-                Button { copy(model.sourceText, hint: "已复制文字") } label: {
+                Button { model.copyText(model.sourceText, closeAfterCopy: true) } label: {
                     Label("复制文字", systemImage: "doc.on.doc")
                 }
                 .disabled(model.sourceText.isEmpty)
             case .table:
-                Button { copy(model.ocrTable?.markdown ?? "", hint: "已复制 Markdown") } label: {
+                Button { model.copyText(model.ocrTable?.markdown ?? "", closeAfterCopy: true) } label: {
                     Label("复制 Markdown", systemImage: "doc.on.doc")
                 }
                 .disabled(model.ocrTable?.isEmpty != false)
-                Button { copy(model.ocrTable?.tsv ?? "", hint: "已复制表格") } label: {
+                Button { model.copyText(model.ocrTable?.tsv ?? "", closeAfterCopy: true) } label: {
                     Label("复制表格", systemImage: "tablecells")
                 }
                 .disabled(model.ocrTable?.isEmpty != false)
@@ -234,7 +234,7 @@ struct OCRWorkspaceView: View {
                 }
                 .disabled(model.ocrTable?.isEmpty != false)
             case .formula:
-                Button { copy(model.ocrFormula, hint: "已复制 LaTeX") } label: {
+                Button { model.copyText(model.ocrFormula, closeAfterCopy: true) } label: {
                     Label("复制 LaTeX", systemImage: "doc.on.doc")
                 }
                 .disabled(model.ocrFormula.isEmpty)
@@ -248,13 +248,7 @@ struct OCRWorkspaceView: View {
         .padding(.horizontal, 16)
         .frame(height: 52)
         .background(Palette.panel)
-        .onChange(of: mode) { _, _ in copiedHint = nil }
-    }
-
-    private func copy(_ text: String, hint: String) {
-        guard !text.isEmpty else { return }
-        model.copyText(text)
-        copiedHint = hint
+        .onChange(of: mode) { _, _ in exportHint = nil }
     }
 
     private func exportCSV() {
@@ -265,7 +259,7 @@ struct OCRWorkspaceView: View {
         guard panel.runModal() == .OK, let url = panel.url else { return }
         do {
             try table.csv.write(to: url, atomically: true, encoding: .utf8)
-            copiedHint = "已导出 CSV"
+            exportHint = "已导出 CSV"
         } catch {
             model.errorMessage = "导出失败：\(error.localizedDescription)"
         }
