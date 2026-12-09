@@ -1,10 +1,10 @@
-# NookPup
+# NookBox
 
-<img src="docs/brand/nookpup.png" alt="The NookPup logo: a cream and lime geometric N" width="112">
+<img src="docs/brand/nookbox.png" alt="The NookBox logo: a cream and lime geometric N" width="112">
 
 **English** · [简体中文](README.zh-CN.md)
 
-NookPup is a native Mac menu bar toolkit for capturing and translating, searching your clipboard, launching apps, and working with files in Finder. Earlier releases are named PawShot.
+NookBox is a native Mac menu bar toolkit for capturing and translating, searching your clipboard, launching apps, and working with files in Finder. Earlier releases are named PawShot.
 
 **[Download the latest release](https://github.com/youcanyoudonocannobb/shiguang-screenshot/releases/latest)** · macOS 15 or later · Apple silicon
 
@@ -18,11 +18,11 @@ NookPup is a native Mac menu bar toolkit for capturing and translating, searchin
 - **Search and reuse** Find past clipboard items by text or type. Use the launcher to search apps, prefix a query with `/` to find files, or generate variable names and test data. The toolbox handles JSON, Base64, and other conversions.
 - **Work in Finder** Use the Finder extension to create files, copy paths, compress or extract archives, jump to favorite folders, and open files or folders with your chosen apps.
 
-## NookPup in action
+## NookBox in action
 
 ### Table OCR
 
-The original image stays on the left while NookPup rebuilds the table on the right. Copy the result as Markdown or export it as CSV.
+The original image stays on the left while NookBox rebuilds the table on the right. Copy the result as Markdown or export it as CSV.
 
 ![Table OCR with the source image on the left and three reconstructed columns on the right](docs/screenshots/table-ocr.jpg)
 

@@ -1,10 +1,10 @@
-# NookPup
+# NookBox
 
-<img src="docs/brand/nookpup.png" alt="NookPup 标志：米白与青柠绿组成的几何 N" width="112">
+<img src="docs/brand/nookbox.png" alt="NookBox 标志：米白与青柠绿组成的几何 N" width="112">
 
 [English](README.md) · **简体中文**
 
-NookPup 是你的 Mac 菜单栏工具箱。能截图录制、识别和翻译文字，也能找回剪贴板内容、启动应用和扩展访达右键菜单。早期版本名为 PawShot。
+NookBox 是你的 Mac 菜单栏工具箱。能截图录制、识别和翻译文字，也能找回剪贴板内容、启动应用和扩展访达右键菜单。早期版本名为 PawShot。
 
 **[下载最新版](https://github.com/youcanyoudonocannobb/shiguang-screenshot/releases/latest)** · 需要 macOS 15 或以上及 Apple 芯片
 

@@ -183,7 +183,7 @@ struct SettingsView: View {
                                  size: 38,
                                  language: model.appLanguage)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("NookPup").font(.system(size: 13.5, weight: .semibold))
+                    Text("NookBox").font(.system(size: 13.5, weight: .semibold))
                     Text("偏好设置").font(.system(size: 11)).foregroundStyle(Palette.muted)
                 }
                 Spacer(minLength: 0)
@@ -256,7 +256,7 @@ struct SettingsView: View {
     private var permissionHelp: some View {
         VStack(alignment: .leading, spacing: 20) {
             SettingsSymbolTile(symbol: "lock.shield", accented: true, size: 40)
-            Text("允许 NookPup 访问屏幕").font(.system(size: 22, weight: .semibold))
+            Text("允许 NookBox 访问屏幕").font(.system(size: 22, weight: .semibold))
             Text(model.screenPermission.detail).font(.system(size: 13))
                 .foregroundStyle(Palette.muted).fixedSize(horizontal: false, vertical: true)
             HStack {
@@ -267,7 +267,7 @@ struct SettingsView: View {
             HStack {
                 Button("稍后", role: .cancel) { model.showsPermissionHelp = false }
                 Spacer()
-                Button("重启 NookPup") { model.restartApp?() }
+                Button("重启 NookBox") { model.restartApp?() }
             }
         }
         .padding(28).frame(width: 480).background(Palette.background)
@@ -424,7 +424,7 @@ private struct SettingsDetailView: View {
                 SettingsToggle(
                     "登录时自动启动",
                     detail: model.launchAtLoginRequiresApproval
-                        ? "等待你在系统设置中允许 NookPup"
+                        ? "等待你在系统设置中允许 NookBox"
                         : "登录 Mac 后自动在菜单栏运行",
                     isOn: Binding(
                         get: { model.launchAtLoginEnabled || model.launchAtLoginRequiresApproval },
@@ -459,7 +459,7 @@ private struct SettingsDetailView: View {
                 .disabled(isExportingConfiguration || isImportingConfiguration || pendingConfigurationImport != nil)
             SettingsSeparator()
             SettingsActionRow(title: "导入配置",
-                              detail: "读取 NookPup 配置备份，确认后恢复设置",
+                              detail: "读取 NookBox 配置备份，确认后恢复设置",
                               symbol: "square.and.arrow.down") { importConfiguration() }
                 .disabled(isExportingConfiguration || isImportingConfiguration || pendingConfigurationImport != nil || model.isBusy)
             if let error = configurationImportError {
@@ -591,9 +591,9 @@ private struct SettingsDetailView: View {
     private func importErrorDescription(_ error: Error) -> String {
         guard let error = error as? ConfigurationFileError else { return error.localizedDescription }
         switch error {
-        case .tooLarge: return L("配置文件超过 8 MB，请选择 NookPup 导出的 JSON 文件。")
-        case .invalidFormat: return L("这不是有效的 NookPup 配置备份。")
-        case .unsupportedVersion: return L("暂不支持此配置版本，请使用兼容版本的 NookPup。")
+        case .tooLarge: return L("配置文件超过 8 MB，请选择 NookBox 导出的 JSON 文件。")
+        case .invalidFormat: return L("这不是有效的 NookBox 配置备份。")
+        case .unsupportedVersion: return L("暂不支持此配置版本，请使用兼容版本的 NookBox。")
         case .invalidData: return L("配置内容缺失或损坏，当前设置未更改。")
         case .invalidValue(let field): return "\(L("配置值无效"))：\(L(field))"
         }
@@ -923,7 +923,7 @@ private struct SettingsDetailView: View {
                 }
                 SettingsSeparator()
                 if finderActions.coverage == .allFolders {
-                    SettingsRow("完整磁盘访问", detail: "使用系统保护的目录时，为 NookPup 授权一次") {
+                    SettingsRow("完整磁盘访问", detail: "使用系统保护的目录时，为 NookBox 授权一次") {
                         Button("打开系统设置") { finderActions.openDiskAccessSettings() }
                     }
                 } else {
@@ -1053,7 +1053,7 @@ private struct SettingsDetailView: View {
             }
             SettingsSection("划词翻译") {
                 SettingsRow("辅助功能访问",
-                            detail: SelectedTextReader.isTrusted ? "已授权，可读取其他应用的选中文字" : "需要在系统设置中允许 NookPup 读取选中文字") {
+                            detail: SelectedTextReader.isTrusted ? "已授权，可读取其他应用的选中文字" : "需要在系统设置中允许 NookBox 读取选中文字") {
                     HStack(spacing: 10) {
                         Text(SelectedTextReader.isTrusted ? "已授权" : "待授权")
                             .foregroundStyle(SelectedTextReader.isTrusted ? Palette.success : Palette.warning)
@@ -1094,7 +1094,7 @@ private struct SettingsDetailView: View {
                                  size: 72,
                                  language: model.appLanguage)
                 VStack(alignment: .leading, spacing: 5) {
-                    Text("NookPup").font(.system(size: 20, weight: .semibold))
+                    Text("NookBox").font(.system(size: 20, weight: .semibold))
                     Text("你的 Mac 菜单栏工具箱").font(.system(size: 12)).foregroundStyle(Palette.muted)
                     (Text("版本") + Text(verbatim: " \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "-") (\(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "-"))"))
                         .font(.system(size: 11)).foregroundStyle(Palette.muted)
@@ -1179,7 +1179,7 @@ private struct ConfigurationImportConfirmation: View {
                     Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 10) {
                         previewRow("备份文件", pending.url.lastPathComponent)
                         previewRow("导出时间", pending.plan.configuration.exportedAt.formatted(date: .abbreviated, time: .shortened))
-                        previewRow("备份版本", "NookPup \(pending.plan.configuration.appVersion) (\(pending.plan.configuration.buildNumber))")
+                        previewRow("备份版本", "NookBox \(pending.plan.configuration.appVersion) (\(pending.plan.configuration.buildNumber))")
                         previewRow("界面语言", pending.plan.appLanguage.nativeTitle)
                         previewRow("翻译引擎", pending.plan.provider.title)
                         previewRow("AI 接口", pending.plan.aiAPI.title)

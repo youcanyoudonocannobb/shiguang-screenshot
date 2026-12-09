@@ -369,7 +369,7 @@ final class AppModel: ObservableObject {
         }
         refreshLaunchAtLoginState()
         if launchAtLoginRequiresApproval {
-            launchAtLoginMessage = "已提交登录项，请在“系统设置 > 通用 > 登录项”中允许 NookPup。"
+            launchAtLoginMessage = "已提交登录项，请在“系统设置 > 通用 > 登录项”中允许 NookBox。"
         }
     }
 
@@ -949,7 +949,7 @@ final class AppModel: ObservableObject {
             // show the settings window with a retry hint instead.
             errorMessage = screenPermission.refresh()
                 ? "屏幕访问暂时不可用，请再试一次。"
-                : "屏幕访问尚未生效。请在「系统设置 → 隐私与安全性 → 屏幕与系统音频录制」中确认 NookPup 已开启，然后重启 NookPup。"
+                : "屏幕访问尚未生效。请在「系统设置 → 隐私与安全性 → 屏幕与系统音频录制」中确认 NookBox 已开启，然后重启 NookBox。"
             showWindow?()
         } else {
             errorMessage = "截图失败：\(error.localizedDescription)"
@@ -1426,7 +1426,7 @@ final class AppModel: ObservableObject {
         guard let output = renderedImage(), let data = output.pngData else { return }
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.png]
-        let title = (currentRecord?.title ?? "NookPup")
+        let title = (currentRecord?.title ?? "NookBox")
             .replacingOccurrences(of: "/", with: "-").replacingOccurrences(of: ":", with: "-")
         panel.nameFieldStringValue = "\(title).png"
         NSApp.activate(ignoringOtherApps: true)

@@ -36,7 +36,7 @@ enum BrandArtwork {
             return true
         }
         image.isTemplate = tintHex == nil
-        image.accessibilityDescription = "NookPup"
+        image.accessibilityDescription = "NookBox"
         return image
     }
 
@@ -81,7 +81,7 @@ enum BrandArtwork {
             return true
         }
         image.isTemplate = false
-        image.accessibilityDescription = "NookPup"
+        image.accessibilityDescription = "NookBox"
         return image
     }
 

@@ -3,9 +3,9 @@
 <plist version="1.0">
 <dict>
     <key>CFBundleDisplayName</key>
-    <string>NookPup</string>
+    <string>NookBox</string>
     <key>CFBundleName</key>
-    <string>NookPup Finder</string>
+    <string>NookBox Finder</string>
     <key>CFBundleIdentifier</key>
     <string>dev.shiguang.screenshot.finder</string>
     <key>CFBundleExecutable</key>
