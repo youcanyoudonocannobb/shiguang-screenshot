@@ -1,4 +1,5 @@
 import AppKit
+import Carbon
 import CoreText
 
 private struct CheckFailure: LocalizedError {
@@ -234,8 +235,28 @@ struct ScrollCaptureChecks {
                     "Invisible windows and menus must not become capture targets")
     }
 
+    @MainActor static func holdToScroll() throws {
+        let key = ScrollCaptureHoldKey()
+        let s = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(kVK_ANSI_S), keyDown: true)!
+        s.flags = []
+        try require(key.consume(.keyDown, s) && key.holdingS, "Press S to start scrolling")
+        try require(key.consume(.keyUp, s) && !key.holdingS, "Release S to stop scrolling")
+        _ = key.consume(.keyDown, s)
+        key.checkFocus(false)
+        s.setIntegerValueField(.keyboardEventAutorepeat, value: 1)
+        try require(key.consume(.keyDown, s) && !key.holdingS, "Repeat must not resume after losing focus")
+        s.setIntegerValueField(.keyboardEventAutorepeat, value: 0)
+        s.flags = .maskCommand
+        try require(!key.consume(.keyDown, s) && !key.holdingS, "Pass Command-S through")
+        s.flags = []
+        _ = key.consume(.keyDown, s)
+        key.remove()
+        try require(!key.holdingS && !key.available, "Finishing a capture releases the key")
+    }
+
     static func main() async {
         let checks: [(String, () async throws -> Void)] = [
+            ("hold_S_release_focus_and_command_shortcuts", holdToScroll),
             ("exact_overlap_and_lossless_pixel_composition", exactComposition),
             ("duplicate_end_and_backward_scroll_recovery", duplicateAndReverse),
             ("missing_overlap_is_rejected_and_recoverable", gapAndRecovery),

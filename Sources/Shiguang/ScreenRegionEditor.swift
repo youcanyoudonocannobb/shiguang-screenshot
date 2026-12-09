@@ -226,7 +226,7 @@ private final class ScreenRegionEditorView: NSView {
                 return
             }
             if key == "s" {
-                model.captureScrolling(.automatic)
+                if !event.isARepeat { model.captureScrolling(.manual) }
                 return
             }
             if key == "t" {

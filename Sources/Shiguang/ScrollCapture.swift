@@ -57,6 +57,7 @@ final class ScrollCaptureController: ObservableObject {
     private var scrollPoint = CGPoint.zero
     private var clampedToWindow = false
     private var lastCandidate: ScrollFrameSample?
+    private let holdKey = ScrollCaptureHoldKey()
 
     init(mode: ScrollCaptureMode) { self.mode = mode }
 
@@ -65,7 +66,9 @@ final class ScrollCaptureController: ObservableObject {
         let cursor = CGPoint(x: global.midX, y: primaryTop - global.midY)
         let captureBounds = CGRect(x: global.minX, y: primaryTop - global.maxY, width: global.width, height: global.height)
         let target = ScrollCaptureTarget.at(cursor, covering: captureBounds)
+        if mode == .manual, let target { holdKey.install(for: target.processID) }
         task = Task {
+            defer { holdKey.remove() }
             do {
                 guard local.width >= 80, local.height >= 120 else { throw CaptureFailure.invalidSelection }
                 guard let target else { throw ScrollStitchError.targetUnavailable }
@@ -117,19 +120,27 @@ final class ScrollCaptureController: ObservableObject {
                         status = "已达到 5 分钟，正在生成长图"
                         break
                     }
-                    if mode == .automatic {
+                    let targetIsFront = NSWorkspace.shared.frontmostApplication?.processIdentifier == target.processID
+                    holdKey.checkFocus(targetIsFront)
+                    let heldScroll = mode == .manual && holdKey.holdingS
+                    if mode == .automatic || heldScroll {
                         if paused {
                             try await Task.sleep(for: .milliseconds(150))
                             continue
                         }
-                        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == target.processID else {
+                        guard targetIsFront else {
                             status = "请切回选中的窗口，自动滚动将继续"
                             try await Task.sleep(for: .milliseconds(250))
                             continue
                         }
                         guard CGPreflightPostEventAccess() else {
-                            paused = true
-                            status = "自动滚动权限不可用，可结束保存或改用手动长截图"
+                            if heldScroll {
+                                holdKey.remove()
+                                status = "向下缓慢滚动，完成后点击完成"
+                            } else {
+                                paused = true
+                                status = "自动滚动权限不可用，可结束保存或改用手动长截图"
+                            }
                             continue
                         }
                         guard let event = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1,
@@ -146,7 +157,7 @@ final class ScrollCaptureController: ObservableObject {
                     let frame = try await capture()
                     let sample = try ScrollFrameSample(frame)
                     if mode == .manual {
-                        _ = try await accept(frame)
+                        if try await accept(frame) == .noOverlap { holdKey.stopUntilNextPress() }
                         self.lastCandidate = sample
                         continue
                     }
@@ -225,12 +236,14 @@ final class ScrollCaptureController: ObservableObject {
         guard !finishing else { return }
         finishing = true
         finishRequested = true
+        holdKey.remove()
         status = "正在生成长图…"
     }
 
     func cancel() {
         guard !cancelled else { return }
         cancelled = true
+        holdKey.remove()
         task?.cancel()
         task = nil
         onCancel?()
@@ -265,7 +278,8 @@ final class ScrollCaptureController: ObservableObject {
             if mode == .automatic {
                 status = clampedToWindow ? "选区超出窗口，已按窗口内区域自动拼接" : "正在自动滚动拼接"
             } else {
-                status = clampedToWindow ? "选区超出窗口，已按窗口内区域拼接 · 向下滚动，完成后点击完成" :
+                status = holdKey.available ? L("按住 S 向下滚动，松开暂停，也可使用滚轮") :
+                    clampedToWindow ? "选区超出窗口，已按窗口内区域拼接 · 向下滚动，完成后点击完成" :
                     "向下缓慢滚动，完成后点击完成"
             }
         case .unchanged: break
