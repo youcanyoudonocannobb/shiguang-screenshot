@@ -86,6 +86,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private weak var quickToolReturnWindow: NSWindow?
     private var toolboxWindow: NSPanel?
     private var selectionTranslationPanel: SelectionTranslationPanel?
+    private var selectionReadTask: Task<Void, Never>?
     private var selectionTranslationReturnApplication: NSRunningApplication?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -415,24 +416,63 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             requestSelectionAccess(for: "划词翻译")
             return
         }
-        guard let selection = SelectedTextReader.selection(
-            applicationPID: lastExternalApplication?.processIdentifier
-        ) else {
-            let alert = NSAlert()
-            alert.messageText = "没有读取到选中的文字"
-            alert.informativeText = "请先在网页、文档或输入框中选中文字，再按划词翻译快捷键。"
-            alert.addButton(withTitle: "知道了")
-            NSApp.activate(ignoringOtherApps: true)
-            alert.runModal()
+        guard selectionReadTask == nil else { return }
+        guard !IsSecureEventInputEnabled() else { showNoSelectedText(); return }
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        let front = NSWorkspace.shared.frontmostApplication
+        if front?.processIdentifier == ownPID, let view = NSApp.keyWindow?.firstResponder as? NSTextView,
+           !(view.delegate is NSSecureTextField), view.selectedRange().length > 0,
+           let text = SelectedTextReader.normalized((view.string as NSString).substring(with: view.selectedRange())) {
+            presentSelectionTranslation(.init(text: text, bounds: nil), from: nil)
             return
         }
-        presentSelectionTranslation(selection)
+        guard let source = captureTargetApplication(), !source.isTerminated else { showNoSelectedText(); return }
+        let pid = source.processIdentifier
+        selectionReadTask = Task { [weak self] in
+            guard let self else { return }
+            defer { selectionReadTask = nil }
+            let read = await Task.detached(priority: .userInitiated) { SelectedTextReader.read(applicationPID: pid) }.value
+            let currentPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+            guard currentPID == pid || (front?.processIdentifier == ownPID && currentPID == ownPID) else { return }
+            switch read {
+            case .selected(let selection):
+                presentSelectionTranslation(selection, from: source)
+                return
+            case .tryCopy:
+                if currentPID == ownPID {
+                    guard source.activate(options: []) else { showNoSelectedText(); return }
+                    for _ in 0..<15 where NSWorkspace.shared.frontmostApplication?.processIdentifier == ownPID {
+                        try? await Task.sleep(for: .milliseconds(20))
+                    }
+                }
+                let stillFocused = { NSWorkspace.shared.frontmostApplication?.processIdentifier == pid }
+                let text = await clipboard.textFromSelectionCopy(sourceID: source.bundleIdentifier, stillFocused: stillFocused) {
+                    SelectedTextReader.requestCopy(in: pid)
+                }
+                guard stillFocused() else { return }
+                if let text {
+                    presentSelectionTranslation(.init(text: text, bounds: nil), from: source)
+                    return
+                }
+            case .unavailable: break
+            }
+            showNoSelectedText()
+        }
     }
 
-    private func presentSelectionTranslation(_ selection: SelectedTextSelection) {
+    private func showNoSelectedText() {
+        let alert = NSAlert()
+        alert.messageText = L("没有读取到选中的文字")
+        alert.informativeText = L("当前应用未提供可读取的选区。也可以复制文字后使用「翻译剪贴板」。")
+        alert.addButton(withTitle: L("知道了"))
+        NSApp.activate(ignoringOtherApps: true)
+        alert.runModal()
+    }
+
+    private func presentSelectionTranslation(_ selection: SelectedTextSelection, from source: NSRunningApplication?) {
         if captureController?.isActive == true { captureController?.cancelByUser() }
         selectionTranslationPanel?.orderOut(nil)
-        selectionTranslationReturnApplication = lastExternalApplication
+        selectionTranslationReturnApplication = source
 
         let panel = SelectionTranslationPanel(
             contentRect: NSRect(

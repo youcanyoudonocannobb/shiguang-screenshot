@@ -927,6 +927,9 @@ struct EditorFeatureChecks {
     }
 
     static func selectedTextTranslation() async throws {
+        try require(SelectedTextReader.selectedSubstring("🟢选中词 / rest", range: .init(location: 2, length: 3)) == "选中词" &&
+                    SelectedTextReader.selectedSubstring("word", range: .init(location: 1, length: .max)) == nil,
+                    "Range-only controls must extract exactly the selected UTF-16 text and reject stale ranges")
         try require(SelectedTextReader.normalized(nil) == nil,
                     "Missing selected text must not start translation")
         try require(SelectedTextReader.normalized(" \n\t ") == nil,

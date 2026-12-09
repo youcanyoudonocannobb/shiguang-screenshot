@@ -179,9 +179,40 @@ struct ClipboardChecks {
                     "Removing history must not change the current clipboard")
     }
 
-    static func main() {
+    static func temporarySelectionCopy() async throws {
+        let f = Fixture(); defer { f.clean() }
+        let old = ClipboardSnapshot(items: [["public.utf8-plain-text": Data("old text".utf8),
+                                            "public.html": Data("<b>old text</b>".utf8)],
+                                           ["custom.type": Data([0, 1, 2])]])
+        try old.write(to: f.board)
+        let selected = await f.history.textFromSelectionCopy(sourceID: "test", stillFocused: { true }) {
+            f.board.clearContents()
+            let ok = f.board.setString(" selected words ", forType: .string)
+            f.history.poll()
+            return ok
+        }
+        try require(selected == "selected words" && ClipboardSnapshot.read(f.board)?.items == old.items,
+                    "Temporary copy must read new text and restore every previous format")
+        f.history.poll()
+        try require(f.history.entries.isEmpty, "Selection translation must not add clipboard history")
+        let stale = await f.history.textFromSelectionCopy(sourceID: "test", stillFocused: { true }) { true }
+        try require(stale == nil && ClipboardSnapshot.read(f.board)?.items == old.items,
+                    "Copy without a selection must not read old clipboard text")
+        let race = await f.history.textFromSelectionCopy(sourceID: "test", stillFocused: { true }) {
+            for text in ["selection", "newer copy"] {
+                f.board.clearContents()
+                f.board.setString(text, forType: .string)
+            }
+            return true
+        }
+        try require(race == nil && f.board.string(forType: .string) == "newer copy",
+                    "A newer clipboard change must win")
+    }
+
+    static func main() async {
         let unchanged = NSPasteboard.general.changeCount
-        let checks: [(String, () throws -> Void)] = [
+        let checks: [(String, () async throws -> Void)] = [
+            ("temporary_copy_restores_formats_and_rejects_stale_text", temporarySelectionCopy),
             ("rich_text_multiple_items_and_relaunch", richTextAndPersistence),
             ("image_pixels_thumbnail_and_deduplication", imageCopyAndPreview),
             ("native_gif_and_video_file_clipboard", nativeMediaRepresentations),
@@ -192,7 +223,7 @@ struct ClipboardChecks {
         ]
         var failures = 0
         for (name, run) in checks {
-            do { try run(); print("PASS \(name)") }
+            do { try await run(); print("PASS \(name)") }
             catch { failures += 1; print("FAIL \(name): \(error.localizedDescription)") }
         }
         if NSPasteboard.general.changeCount != unchanged { failures += 1; print("FAIL tests_changed_system_clipboard") }

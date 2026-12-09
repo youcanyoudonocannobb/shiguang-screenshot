@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import Carbon
 
 struct SelectedTextSelection {
     let text: String
@@ -17,66 +18,86 @@ enum SelectedTextReader {
         return AXIsProcessTrustedWithOptions(options)
     }
 
-    static func selectedText(applicationPID: pid_t? = nil) -> String? {
-        selection(applicationPID: applicationPID)?.text
+    enum Result {
+        case selected(SelectedTextSelection), tryCopy, unavailable
     }
 
-    static func selection(applicationPID: pid_t? = nil) -> SelectedTextSelection? {
-        guard isTrusted else { return nil }
-        if let selection = focusedSelection(AXUIElementCreateSystemWide()) {
-            return selection
-        }
-        guard let applicationPID else { return nil }
-        return focusedSelection(AXUIElementCreateApplication(applicationPID))
+    private static func attribute(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success else { return nil }
+        return value
     }
 
-    private static func focusedSelection(_ root: AXUIElement) -> SelectedTextSelection? {
-        var focusedValue: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(
-            root,
-            kAXFocusedUIElementAttribute as CFString,
-            &focusedValue
-        ) == .success, let focusedValue else { return nil }
-
-        let focused = focusedValue as! AXUIElement
-        var selectedValue: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(
-            focused,
-            kAXSelectedTextAttribute as CFString,
-            &selectedValue
-        ) == .success, let selectedValue else { return nil }
-
-        let resolvedText: String?
-        if let value = selectedValue as? String {
-            resolvedText = normalized(value)
-        } else if let value = selectedValue as? NSAttributedString {
-            resolvedText = normalized(value.string)
-        } else {
-            resolvedText = nil
-        }
-        guard let resolvedText else { return nil }
-        return SelectedTextSelection(text: resolvedText, bounds: selectedBounds(of: focused))
+    private static func element(_ value: CFTypeRef?) -> AXUIElement? {
+        guard let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
+        return (value as! AXUIElement)
     }
 
-    private static func selectedBounds(of element: AXUIElement) -> CGRect? {
-        var rangeValue: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(
-            element,
-            kAXSelectedTextRangeAttribute as CFString,
-            &rangeValue
-        ) == .success, let rangeValue, CFGetTypeID(rangeValue) == AXValueGetTypeID() else {
-            return nil
+    static func read(applicationPID: pid_t) -> Result {
+        guard isTrusted, !IsSecureEventInputEnabled() else { return .unavailable }
+        let app = AXUIElementCreateApplication(applicationPID)
+        AXUIElementSetMessagingTimeout(app, 0.4)
+        var focused = element(attribute(app, kAXFocusedUIElementAttribute))
+        if focused == nil, let systemFocus = element(attribute(AXUIElementCreateSystemWide(), kAXFocusedUIElementAttribute)) {
+            var owner: pid_t = 0
+            if AXUIElementGetPid(systemFocus, &owner) == .success, owner == applicationPID { focused = systemFocus }
         }
-        let range = rangeValue as! AXValue
-        guard AXValueGetType(range) == .cfRange else { return nil }
+        var emptyInsertionPoint = false
+        // Web selections can belong to the web area above the focused link or paragraph.
+        for _ in 0..<12 {
+            guard let current = focused else { break }
+            if attribute(current, kAXSubroleAttribute) as? String == kAXSecureTextFieldSubrole ||
+                attribute(current, "AXProtectedContent") as? Bool == true { return .unavailable }
+            let role = attribute(current, kAXRoleAttribute) as? String
+            if role == kAXWindowRole || role == kAXApplicationRole { break }
+            let range = attribute(current, kAXSelectedTextRangeAttribute)
+            let nativeText = string(attribute(current, kAXSelectedTextAttribute))
+            if let text = nativeText {
+                return .selected(.init(text: text, bounds: bounds(current, range, kAXBoundsForRangeParameterizedAttribute)))
+            }
+            if let range, CFGetTypeID(range) == AXValueGetTypeID() {
+                var span = CFRange()
+                if AXValueGetValue(range as! AXValue, .cfRange, &span) {
+                    if span.length > 0 {
+                        let text = string(parameter(current, kAXStringForRangeParameterizedAttribute, range))
+                            ?? selectedSubstring(attribute(current, kAXValueAttribute) as? String, range: span)
+                        if let text {
+                            return .selected(.init(text: text, bounds: bounds(current, range, kAXBoundsForRangeParameterizedAttribute)))
+                        }
+                    }
+                    if span.length == 0 && (role == kAXTextAreaRole || role == kAXTextFieldRole) {
+                        emptyInsertionPoint = true
+                    }
+                }
+            }
+            if let markers = attribute(current, kAXSelectedTextMarkerRangeAttribute),
+               let text = string(parameter(current, kAXStringForTextMarkerRangeParameterizedAttribute, markers)) {
+                return .selected(.init(text: text, bounds: bounds(current, markers, kAXBoundsForTextMarkerRangeParameterizedAttribute)))
+            }
+            focused = element(attribute(current, kAXParentAttribute))
+        }
+        return emptyInsertionPoint ? .unavailable : .tryCopy
+    }
 
-        var boundsValue: CFTypeRef?
-        guard AXUIElementCopyParameterizedAttributeValue(
-            element,
-            kAXBoundsForRangeParameterizedAttribute as CFString,
-            range,
-            &boundsValue
-        ) == .success, let boundsValue, CFGetTypeID(boundsValue) == AXValueGetTypeID() else {
+    private static func string(_ value: CFTypeRef?) -> String? {
+        normalized(value as? String ?? (value as? NSAttributedString)?.string)
+    }
+
+    static func selectedSubstring(_ text: String?, range: CFRange) -> String? {
+        guard let text, range.location >= 0, range.length > 0 else { return nil }
+        let value = text as NSString
+        guard range.location <= value.length, range.length <= value.length - range.location else { return nil }
+        return normalized(value.substring(with: NSRange(location: range.location, length: range.length)))
+    }
+
+    private static func parameter(_ element: AXUIElement, _ name: String, _ argument: CFTypeRef) -> CFTypeRef? {
+        var value: CFTypeRef?
+        guard AXUIElementCopyParameterizedAttributeValue(element, name as CFString, argument, &value) == .success else { return nil }
+        return value
+    }
+
+    private static func bounds(_ element: AXUIElement, _ range: CFTypeRef?, _ name: String) -> CGRect? {
+        guard let range, let boundsValue = parameter(element, name, range), CFGetTypeID(boundsValue) == AXValueGetTypeID() else {
             return nil
         }
         let value = boundsValue as! AXValue
@@ -86,6 +107,19 @@ enum SelectedTextReader {
               bounds.width.isFinite, bounds.height.isFinite,
               bounds.width > 0, bounds.height > 0 else { return nil }
         return bounds
+    }
+
+    static func requestCopy(in pid: pid_t) -> Bool {
+        guard !IsSecureEventInputEnabled(),
+              NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+              let down = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(kVK_ANSI_C), keyDown: true),
+              let up = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(kVK_ANSI_C), keyDown: false)
+        else { return false }
+        for event in [down, up] {
+            event.flags = .maskCommand
+            event.postToPid(pid)
+        }
+        return true
     }
 
     static func normalized(_ text: String?) -> String? {

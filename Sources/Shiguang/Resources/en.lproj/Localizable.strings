@@ -645,3 +645,4 @@
 "配置来源" = "Configuration source";
 "手动配置" = "Manual setup";
 "本机网关无需密钥" = "No key needed for the local gateway";
+"当前应用未提供可读取的选区。也可以复制文字后使用「翻译剪贴板」。" = "The app did not provide readable selected text. You can also copy the text and choose Translate Clipboard.";

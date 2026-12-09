@@ -19,23 +19,29 @@ struct ClipboardSnapshot: Codable {
     var items: [[String: Data]]
     static let maximumBytes = 64 * 1024 * 1024
 
-    static func read(_ pasteboard: NSPasteboard) -> Self? {
+    static func read(_ pasteboard: NSPasteboard, forRestoration: Bool = false) -> Self? {
         let change = pasteboard.changeCount
-        let source = pasteboard.pasteboardItems ?? []
+        guard let source = pasteboard.pasteboardItems else { return nil }
         let excluded = ["org.nspasteboard.ConcealedType", "org.nspasteboard.TransientType"]
         guard !source.contains(where: { item in excluded.contains { item.types.contains(NSPasteboard.PasteboardType($0)) } }) else { return nil }
         var remaining = maximumBytes
-        let items = source.compactMap { item -> [String: Data]? in
+        var items: [[String: Data]] = []
+        for item in source {
             var values: [String: Data] = [:]
             for type in item.types {
-                guard let data = item.data(forType: type), !data.isEmpty, data.count <= remaining else { continue }
+                guard let data = item.data(forType: type), data.count <= remaining,
+                      forRestoration || !data.isEmpty else {
+                    if forRestoration { return nil }
+                    continue
+                }
                 values[type.rawValue] = data
                 remaining -= data.count
             }
-            return values.isEmpty ? nil : values
+            if !values.isEmpty { items.append(values) }
+            else if forRestoration { return nil }
         }
         guard pasteboard.changeCount == change else { return nil }
-        return items.isEmpty ? nil : Self(items: items)
+        return items.isEmpty && !forRestoration ? nil : Self(items: items)
     }
 
     var fingerprint: String {
@@ -80,13 +86,17 @@ struct ClipboardSnapshot: Codable {
     func write(to pasteboard: NSPasteboard) throws {
         guard !items.isEmpty else { throw ClipboardFailure.empty }
         guard fileURLs.allSatisfy({ FileManager.default.fileExists(atPath: $0.path) }) else { throw ClipboardFailure.missing }
+        try restore(to: pasteboard)
+    }
+
+    fileprivate func restore(to pasteboard: NSPasteboard) throws {
         let objects = items.map { values -> NSPasteboardItem in
             let item = NSPasteboardItem()
             for (type, data) in values { item.setData(data, forType: NSPasteboard.PasteboardType(type)) }
             return item
         }
         pasteboard.clearContents()
-        guard pasteboard.writeObjects(objects) else { throw ClipboardFailure.write }
+        if !objects.isEmpty && !pasteboard.writeObjects(objects) { throw ClipboardFailure.write }
     }
 
     static func image(_ image: NSImage) throws -> Self {
@@ -198,6 +208,7 @@ final class ClipboardHistory: ObservableObject {
     private let preferences: UserDefaults
     private let limit: Int?
     private var observedChange: Int
+    private var readingSelection = false
     private var lastPublishedChange: Int?
     private var timer: Timer?
     private var storageAvailable = true
@@ -289,6 +300,7 @@ final class ClipboardHistory: ObservableObject {
     func report(_ value: String) { message = value }
 
     func poll() {
+        guard !readingSelection else { return }
         pruneExpiredEntries()
         guard pasteboard.changeCount != observedChange else { return }
         guard canReadInBackground else {
@@ -301,9 +313,50 @@ final class ClipboardHistory: ObservableObject {
     }
 
     func captureCurrent() {
+        guard !readingSelection else { return }
         observedChange = pasteboard.changeCount
         guard let snapshot = ClipboardSnapshot.read(pasteboard) else { return }
         record(snapshot)
+    }
+
+    /// Only consume newly copied plain text. Leave newer user copies and other apps' writes alone.
+    func textFromSelectionCopy(sourceID: String?, stillFocused: () -> Bool,
+                               requestCopy: () -> Bool) async -> String? {
+        guard !readingSelection, stillFocused() else { return nil }
+        let before = pasteboard.changeCount
+        guard let previous = ClipboardSnapshot.read(pasteboard, forRestoration: true),
+              pasteboard.changeCount == before, stillFocused() else { return nil }
+        readingSelection = true
+        defer { readingSelection = false }
+        guard requestCopy() else { return nil }
+        for _ in 0..<40 {
+            guard stillFocused(), !Task.isCancelled else { return nil }
+            let change = pasteboard.changeCount
+            if change == before {
+                do { try await Task.sleep(for: .milliseconds(20)) } catch { return nil }
+                continue
+            }
+            guard change == before + 1 else { return nil }
+            let types = pasteboard.types ?? []
+            if types.isEmpty {
+                do { try await Task.sleep(for: .milliseconds(20)) } catch { return nil }
+                continue
+            }
+            if types.contains(NSPasteboard.PasteboardType("org.nspasteboard.source")),
+               let writer = pasteboard.string(forType: NSPasteboard.PasteboardType("org.nspasteboard.source")),
+               writer != sourceID { return nil }
+            let excluded = ["org.nspasteboard.ConcealedType", "org.nspasteboard.TransientType",
+                            NSPasteboard.PasteboardType.fileURL.rawValue]
+            let text = excluded.contains(where: { types.contains(NSPasteboard.PasteboardType($0)) })
+                ? nil : pasteboard.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard pasteboard.changeCount == change, stillFocused() else { return nil }
+            do {
+                try previous.restore(to: pasteboard)
+                observedChange = pasteboard.changeCount
+            } catch { reportCopyError(error); return nil }
+            return text?.isEmpty == false ? text : nil
+        }
+        return nil
     }
 
     func copyImage(_ image: NSImage) throws { try publish(ClipboardSnapshot.image(image)) }
