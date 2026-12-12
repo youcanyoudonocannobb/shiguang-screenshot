@@ -3,66 +3,160 @@ import SwiftUI
 
 struct TextWorkspaceView: View {
     @ObservedObject var model: AppModel
+    @StoredState private var setupHintDismissed = false
     private var isRecognition: Bool { model.editorMode == .recognition }
     private var needsAISetup: Bool {
-        !isRecognition && model.translationProvider == .ai && !model.aiReady
+        !isRecognition && !setupHintDismissed && model.translationProvider == .ai && !model.aiReady
+    }
+
+    private var providerOptions: [MSnipSegmentOption<TranslationProvider>] {
+        TranslationProvider.allCases.map { item in
+            MSnipSegmentOption(id: item, title: item == .apple ? "Apple 翻译" : "AI 翻译", symbol: item.symbol)
+        }
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(spacing: 0) {
             header
-            VStack(spacing: 0) {
-                HStack(spacing: 0) {
-                    sourcePanel
+            Rectangle().fill(Palette.line).frame(height: 1)
+            VStack(alignment: .leading, spacing: 10) {
+                VStack(spacing: 0) {
                     if !isRecognition {
-                        Rectangle().fill(Palette.line).frame(width: 1)
-                        resultPanel
+                        languageHeaderBar
+                        Rectangle().fill(Palette.line).frame(height: 1)
                     }
+                    HStack(spacing: 0) {
+                        sourcePanel
+                        if !isRecognition {
+                            Rectangle().fill(Palette.line).frame(width: 1)
+                            resultPanel
+                        }
+                    }
+                    .frame(maxHeight: .infinity)
                 }
-                .frame(maxHeight: .infinity)
+                .background(Palette.panel)
+                .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).stroke(Palette.line, lineWidth: 1))
+                if model.errorMessage != nil || needsAISetup { feedback }
             }
-            .background(Palette.panel)
-            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 14).stroke(Palette.line))
-            if model.errorMessage != nil || needsAISetup { feedback }
+            .padding(12)
+            .frame(maxHeight: .infinity)
+            Rectangle().fill(Palette.line).frame(height: 1)
             actionBar
         }
-        .padding(20)
+        .ignoresSafeArea(.container, edges: .top)
         .frame(minWidth: isRecognition ? 480 : 680, minHeight: isRecognition ? 330 : 400)
         .background(Palette.background)
+        .foregroundStyle(Palette.ink)
+        .tint(Palette.accent)
+        .preferredColorScheme(model.appearanceMode.preferredColorScheme)
+        .onChange(of: model.translationProvider) { _, _ in setupHintDismissed = false }
     }
 
     private var header: some View {
         HStack(spacing: 10) {
-            Image(nsImage: NSApp.applicationIconImage)
-                .resizable().scaledToFit().frame(width: 36, height: 36)
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 4) {
-                Text(isRecognition ? "文字识别" : "翻译")
-                    .font(.system(size: 20, weight: .semibold))
-                Text(isRecognition ? "识别后可直接校对" : "读懂选中的每一句")
-                    .font(.system(size: 11)).foregroundStyle(Palette.muted)
-            }
+            Text(isRecognition ? "文字识别" : "翻译")
+                .font(.system(size: 15, weight: .bold))
+                .foregroundStyle(Palette.ink)
+                .padding(.leading, 86)
+
             Spacer(minLength: 16)
+
             if isRecognition {
                 Label("本机识别", systemImage: "lock.shield")
                     .font(.system(size: 11)).foregroundStyle(Palette.muted)
             } else {
-                Menu {
-                    ForEach(TranslationProvider.allCases) { provider in
-                        Button(provider.title) { model.translationProvider = provider }
-                    }
-                    Divider()
-                    Button("翻译设置…") { openTranslationSettings() }
+                MSnipSegmentedControl(
+                    options: providerOptions,
+                    selection: $model.translationProvider,
+                    compact: true
+                )
+                .disabled(model.isBusy)
+
+                Button {
+                    openTranslationSettings()
                 } label: {
-                    Label(model.translationProvider.title, systemImage: model.translationProvider.symbol)
+                    Image(systemName: "slider.horizontal.3")
+                        .font(.system(size: 12, weight: .medium))
+                        .frame(width: 30, height: 30)
+                        .background(Palette.controlBg, in: RoundedRectangle(cornerRadius: 7.5, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 7.5, style: .continuous).stroke(Palette.line, lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+                .help(L("翻译设置…"))
+                .accessibilityLabel("翻译设置…")
+            }
+
+            MSnipThemeToggleButton(model: model)
+        }
+        .padding(.trailing, 18)
+        .frame(height: 50)
+        .background(Palette.barBg)
+        .alignWindowTrafficLights(headerHeight: 50, leadingInset: 18)
+    }
+
+    private var languageHeaderBar: some View {
+        HStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Text("原文")
+                    .font(.system(size: 12, weight: .semibold))
+                languageControl(
+                    accessibilityTitle: "原文语言",
+                    selection: Binding(get: { model.sourceLanguage }, set: { model.languageEdited(source: $0) }),
+                    choices: LanguageChoice.sources
+                )
+                .disabled(model.isBusy)
+                Text("\(model.sourceText.count) \(L("字符"))")
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(Palette.muted)
+                Spacer(minLength: 4)
+                Button {
+                    model.mergeSourceLineBreaks()
+                } label: {
+                    Label("合并断行", systemImage: "text.alignleft")
                         .font(.system(size: 11, weight: .medium))
                 }
-                .menuStyle(.borderlessButton).fixedSize()
-                .disabled(model.isBusy)
-                .accessibilityLabel("选择翻译引擎")
+                .buttonStyle(TextPanelButtonStyle())
+                .disabled(model.sourceText.isEmpty || model.isBusy)
+                copyButton("复制原文", text: model.sourceText)
             }
+            .padding(.leading, 16)
+            .padding(.trailing, 10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            Button {
+                model.swapTranslationLanguages()
+            } label: {
+                Image(systemName: "arrow.left.arrow.right")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(Palette.secondaryInk)
+                    .frame(width: 28, height: 26)
+                    .background(Palette.controlBg, in: RoundedRectangle(cornerRadius: 6.5, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 6.5, style: .continuous).stroke(Palette.line, lineWidth: 1))
+            }
+            .buttonStyle(.plain)
+            .disabled(model.isBusy)
+            .help(L("交换语言"))
+            .accessibilityLabel("交换语言")
+
+            HStack(spacing: 8) {
+                Text("译文")
+                    .font(.system(size: 12, weight: .semibold))
+                languageControl(
+                    accessibilityTitle: "目标语言",
+                    selection: Binding(get: { model.targetLanguage }, set: { model.languageEdited(target: $0) }),
+                    choices: LanguageChoice.targets
+                )
+                .disabled(model.isBusy)
+                Spacer(minLength: 4)
+                copyButton("复制译文", text: model.translatedText)
+            }
+            .padding(.leading, 14)
+            .padding(.trailing, 16)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .frame(height: 42)
+        .background(Palette.barBg)
     }
 
     private func languageControl(accessibilityTitle: String, selection: Binding<String>,
@@ -72,38 +166,43 @@ struct TextWorkspaceView: View {
         }
         .labelsHidden()
         .pickerStyle(.menu)
-        .controlSize(.regular)
+        .controlSize(.small)
         .fixedSize()
         .accessibilityLabel(accessibilityTitle)
     }
 
     private var sourcePanel: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                Text(isRecognition ? "识别文字" : "原文").font(.system(size: 12, weight: .semibold))
-                if !isRecognition {
-                    languageControl(accessibilityTitle: "原文语言",
-                                    selection: Binding(get: { model.sourceLanguage },
-                        set: { model.languageEdited(source: $0) }), choices: LanguageChoice.sources)
-                        .disabled(model.isBusy)
+            if isRecognition {
+                HStack(spacing: 8) {
+                    Text("识别文字").font(.system(size: 12, weight: .semibold))
+                    Text("\(model.sourceText.count) \(L("字符"))")
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundStyle(Palette.muted)
+                    Spacer()
+                    Button {
+                        model.mergeSourceLineBreaks()
+                    } label: {
+                        Label("合并断行", systemImage: "text.alignleft")
+                    }
+                    .buttonStyle(TextPanelButtonStyle())
+                    .disabled(model.sourceText.isEmpty || model.isBusy)
+                    copyButton("复制原文", text: model.sourceText)
                 }
-                Text("\(model.sourceText.count) 字符").font(.system(size: 10)).foregroundStyle(Palette.muted)
-                Spacer()
-                copyButton("复制原文", text: model.sourceText)
+                .padding(.horizontal, 16)
+                .frame(height: 40)
+                Rectangle().fill(Palette.divider).frame(height: 1)
             }
-            .padding(.horizontal, 16).padding(.top, 6).frame(height: 42)
             ZStack(alignment: .topLeading) {
-                if model.sourceText.isEmpty {
-                    Text(model.isRecognizing ? "正在设备上识别文字…" :
-                            isRecognition ? "没有识别到文字，可以重试或输入。" : "粘贴或输入原文…")
-                        .foregroundStyle(Palette.muted).font(.system(size: 15))
-                        .padding(.horizontal, 16).padding(.vertical, 12).allowsHitTesting(false)
-                }
-                TextEditor(text: Binding(get: { model.sourceText }, set: { model.sourceEdited($0) }))
-                    .font(.system(size: 15)).lineSpacing(6)
-                    .scrollContentBackground(.hidden)
-                    .padding(.horizontal, 12).padding(.vertical, 8)
-                    .accessibilityLabel(isRecognition ? "识别文字" : "原文")
+                PlaceholderTextEditor(
+                    text: Binding(get: { model.sourceText }, set: { model.sourceEdited($0) }),
+                    placeholder: L(model.isRecognizing ? "正在设备上识别文字…" :
+                                    isRecognition ? "没有识别到文字，可以重试或输入。" : "粘贴或输入原文…"),
+                    font: .systemFont(ofSize: 14),
+                    lineSpacing: 5,
+                    accessibilityLabel: isRecognition ? "识别文字" : "原文"
+                )
+                    .padding(.horizontal, 12).padding(.vertical, 9)
             }
         }
         .frame(minWidth: 260, maxWidth: .infinity, minHeight: 160, maxHeight: .infinity)
@@ -111,20 +210,10 @@ struct TextWorkspaceView: View {
 
     private var resultPanel: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                Text("译文").font(.system(size: 12, weight: .semibold))
-                languageControl(accessibilityTitle: "目标语言",
-                                selection: Binding(get: { model.targetLanguage },
-                    set: { model.languageEdited(target: $0) }), choices: LanguageChoice.targets)
-                    .disabled(model.isBusy)
-                Spacer()
-                copyButton("复制译文", text: model.translatedText)
-            }
-            .padding(.horizontal, 16).padding(.top, 6).frame(height: 42)
             if model.translatedText.isEmpty {
                 VStack(spacing: 10) {
                     Image(systemName: "text.bubble")
-                        .font(.system(size: 25, weight: .light)).foregroundStyle(Palette.accent.opacity(0.65))
+                        .font(.system(size: 24, weight: .light)).foregroundStyle(Palette.accent.opacity(0.65))
                     Text(model.translationJob != nil ? "正在翻译…" : "译文将在这里呈现")
                         .font(.system(size: 13, weight: .medium)).foregroundStyle(Palette.muted)
                 }
@@ -132,14 +221,14 @@ struct TextWorkspaceView: View {
             } else {
                 ScrollView {
                     Text(model.translatedText)
-                        .foregroundStyle(Palette.ink).font(.system(size: 15)).lineSpacing(6)
+                        .foregroundStyle(Palette.ink).font(.system(size: 14)).lineSpacing(5)
                         .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 18).padding(.vertical, 12)
+                        .padding(.horizontal, 16).padding(.vertical, 13)
                 }
             }
         }
         .frame(minWidth: 260, maxWidth: .infinity, minHeight: 160, maxHeight: .infinity)
-        .background(Palette.sage.opacity(0.65))
+        .background(Palette.sage)
     }
 
     private func copyButton(_ title: String, text: String) -> some View {
@@ -156,16 +245,27 @@ struct TextWorkspaceView: View {
                 Button("重新识别") { model.recognize() }
                     .buttonStyle(QuietButton()).disabled(model.isBusy)
             }
+            if !isRecognition {
+                Button {
+                    model.copyText(model.translatedText, closeAfterCopy: true)
+                } label: {
+                    Label("复制译文", systemImage: "doc.on.doc")
+                }
+                .buttonStyle(QuietButton())
+                .disabled(model.translatedText.isEmpty)
+            }
             Button { model.requestTranslation() } label: {
                 HStack(spacing: 10) {
                     Text(isRecognition ? "翻译文字" : model.translatedText.isEmpty ? "翻译" : "重新翻译")
-                    Text("⌘↩").font(.system(size: 10)).opacity(0.7)
+                    Text("⌘↩").font(.system(size: 10)).opacity(0.75)
                 }
             }
             .buttonStyle(AccentButton()).disabled(!model.canTranslate)
             .keyboardShortcut(.return, modifiers: .command)
         }
-        .fixedSize(horizontal: false, vertical: true)
+        .padding(.horizontal, 16)
+        .frame(height: 48)
+        .background(Palette.barBg)
     }
 
     private var statusBar: some View {
@@ -195,6 +295,18 @@ struct TextWorkspaceView: View {
             if model.translationProvider == .ai {
                 Button("配置 AI") { openTranslationSettings() }.buttonStyle(TextPanelButtonStyle())
             }
+            Button {
+                model.errorMessage = nil
+                setupHintDismissed = true
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 9.5, weight: .bold))
+                    .frame(width: 18, height: 18)
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(Palette.muted)
+            .help("关闭提示")
+            .accessibilityLabel("关闭提示")
         }
         .padding(12).background(Palette.accentSoft.opacity(0.65), in: RoundedRectangle(cornerRadius: 10))
     }
@@ -211,8 +323,8 @@ private struct TextPanelButtonStyle: ButtonStyle {
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label.font(.system(size: 11, weight: .medium)).foregroundStyle(Palette.ink)
-            .padding(.horizontal, 8).padding(.vertical, 6)
-            .background(configuration.isPressed ? Palette.line : hovered ? Palette.accentSoft : Color.clear,
+            .padding(.horizontal, 8).padding(.vertical, 5)
+            .background(configuration.isPressed ? Palette.line : hovered ? Palette.controlHover : Color.clear,
                         in: RoundedRectangle(cornerRadius: 6))
             .opacity(isEnabled ? 1 : 0.4).onHover { hovered = $0 }
     }

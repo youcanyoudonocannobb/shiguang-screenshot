@@ -2,6 +2,13 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
+extension Notification.Name {
+    static let toolboxFindRequested = Notification.Name("NookBox.ToolboxFindRequested")
+    static let toolboxFindNextRequested = Notification.Name("NookBox.ToolboxFindNextRequested")
+    static let toolboxFindPrevRequested = Notification.Name("NookBox.ToolboxFindPrevRequested")
+    static let toolboxEscapeRequested = Notification.Name("NookBox.ToolboxEscapeRequested")
+}
+
 final class ToolboxPanel: NSPanel {
     override func makeFirstResponder(_ responder: NSResponder?) -> Bool {
         let accepted = super.makeFirstResponder(responder)
@@ -13,9 +20,34 @@ final class ToolboxPanel: NSPanel {
         }
         return accepted
     }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        let chars = event.charactersIgnoringModifiers?.lowercased()
+        let isF = chars == "f" || ((chars == nil || chars?.isEmpty == true) && event.keyCode == 3)
+        let isG = chars == "g" || ((chars == nil || chars?.isEmpty == true) && event.keyCode == 5)
+        if flags == .command, isF {
+            NotificationCenter.default.post(name: .toolboxFindRequested, object: self)
+            return true
+        }
+        if flags == .command, isG {
+            NotificationCenter.default.post(name: .toolboxFindNextRequested, object: self)
+            return true
+        }
+        if flags == [.command, .shift], isG {
+            NotificationCenter.default.post(name: .toolboxFindPrevRequested, object: self)
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+
+    override func cancelOperation(_ sender: Any?) {
+        NotificationCenter.default.post(name: .toolboxEscapeRequested, object: self)
+    }
 }
 
 struct ToolboxView: View {
+    @ObservedObject var model: AppModel
     let onCopySuccess: () -> Void
 
     enum Tab: String, CaseIterable, Identifiable {
@@ -31,11 +63,31 @@ struct ToolboxView: View {
     @StoredState private var jsonText = ""
     @StoredState private var jsonStatus: String?
     @StoredState private var jsonStatusIsError = false
+    @StoredState private var isSearchVisible = false
+    @StoredState private var searchQuery = ""
+    @StoredState private var searchMatchCase = false
+    @StoredState private var searchMatches: [NSRange] = []
+    @StoredState private var currentMatchIndex = 0
+    @StoredState private var searchScrollSerial = 0
+    @StoredState private var focusEditorSerial = 0
+    @StoredState private var selectedEditorSnippet = ""
+    @StoredState private var editorCursorLocation = 0
     @StoredState private var encodingMode: EncodingMode = .base64
     @StoredState private var encodingInput = ""
     @StoredState private var encodingOutput = ""
     @StoredState private var encodingError: String?
     @StoredState private var encodingStatus: String?
+    @FocusState private var searchInputFocused: Bool
+
+    private var tabOptions: [MSnipSegmentOption<Tab>] {
+        Tab.allCases.map { MSnipSegmentOption(id: $0, title: $0.title, symbol: $0.symbol) }
+    }
+
+    private var encodingOptions: [MSnipSegmentOption<EncodingMode>] {
+        EncodingMode.allCases.map {
+            MSnipSegmentOption(id: $0, title: $0.title, localized: false)
+        }
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -43,49 +95,56 @@ struct ToolboxView: View {
             Rectangle().fill(Palette.line).frame(height: 1)
             if tab == .json { jsonPane } else { encodingPane }
         }
-        .frame(minWidth: 760, minHeight: 520)
+        .ignoresSafeArea(.container, edges: .top)
+        .frame(minWidth: 820, minHeight: 520)
         .background(Palette.background)
         .foregroundStyle(Palette.ink)
         .tint(Palette.accent)
-        .preferredColorScheme(.light)
+        .preferredColorScheme(model.appearanceMode.preferredColorScheme)
         .animation(nil, value: tab)
+        .onReceive(NotificationCenter.default.publisher(for: .toolboxFindRequested)) { _ in
+            openSearch()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .toolboxFindNextRequested)) { _ in
+            guard tab == .json else { return }
+            if !isSearchVisible { openSearch() }
+            else { stepSearchMatch(forward: true) }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .toolboxFindPrevRequested)) { _ in
+            guard tab == .json else { return }
+            if !isSearchVisible { openSearch() }
+            else { stepSearchMatch(forward: false) }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .toolboxEscapeRequested)) { _ in
+            if tab == .json && isSearchVisible {
+                closeSearch()
+            }
+        }
     }
 
     private var header: some View {
         HStack(spacing: 10) {
-            Image(systemName: "wrench.and.screwdriver")
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(.white)
-                .frame(width: 28, height: 28)
-                .background(Palette.accent, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-            Text("工具箱").font(.system(size: 15, weight: .semibold))
-            Spacer(minLength: 16)
-            HStack(spacing: 4) {
-                ForEach(Tab.allCases) { item in
-                    Button {
-                        tab = item
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: item.symbol).font(.system(size: 11, weight: .semibold))
-                            Text(L(item.title)).font(.system(size: 12, weight: .medium))
-                        }
-                        .foregroundStyle(tab == item ? Color.white : Palette.ink)
-                        .padding(.horizontal, 14)
-                        .frame(height: 28)
-                        .background(tab == item ? Palette.accent : Color.clear,
-                                    in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                }
+            HStack(spacing: 8) {
+                Image(systemName: "wrench.and.screwdriver")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Palette.accent)
+                    .frame(width: 26, height: 26)
+                    .background(Palette.accentSoft, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                Text("工具箱")
+                    .font(.system(size: 14.5, weight: .bold))
             }
-            .padding(3)
-            .background(Palette.background, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 9).stroke(Palette.line))
+            .padding(.leading, 86)
+
+            Spacer(minLength: 16)
+
+            MSnipSegmentedControl(options: tabOptions, selection: $tab, compact: true)
+
+            MSnipThemeToggleButton(model: model)
         }
-        .padding(.horizontal, 18)
-        .frame(height: 54)
-        .background(Palette.panel)
+        .padding(.trailing, 18)
+        .frame(height: 50)
+        .background(Palette.barBg)
+        .alignWindowTrafficLights(headerHeight: 50, leadingInset: 18)
     }
 
     // MARK: - JSON
@@ -94,27 +153,56 @@ struct ToolboxView: View {
         VStack(spacing: 0) {
             toolbar
             Rectangle().fill(Palette.line).frame(height: 1)
-            TextEditor(text: Binding(get: { jsonText }, set: { value in
-                jsonText = value
-                jsonStatus = nil
-                jsonStatusIsError = false
-            }))
-                .font(.system(size: 12.5, design: .monospaced))
-                .scrollContentBackground(.hidden)
-                .padding(.horizontal, 12).padding(.vertical, 10)
+            ZStack(alignment: .topTrailing) {
+                JSONCodeEditor(
+                    text: Binding(get: { jsonText }, set: { value in
+                        jsonText = value
+                        jsonStatus = nil
+                        jsonStatusIsError = false
+                    }),
+                    appearanceMode: model.appearanceMode,
+                    searchMatches: isSearchVisible ? searchMatches : [],
+                    activeMatchIndex: isSearchVisible ? currentMatchIndex : nil,
+                    scrollSerial: searchScrollSerial,
+                    focusEditorSerial: focusEditorSerial,
+                    onSelectionChange: { cursor, snippet in
+                        editorCursorLocation = cursor
+                        selectedEditorSnippet = snippet
+                    }
+                )
                 .background(Palette.panel)
                 .accessibilityLabel("JSON 输入")
                 .overlay(alignment: .topLeading) {
                     if jsonText.isEmpty {
-                        Text("粘贴 JSON 后点击格式化")
+                        Text(L("粘贴 JSON 后点击格式化"))
                             .font(.system(size: 13, design: .monospaced))
                             .foregroundStyle(Palette.muted)
-                            .padding(.horizontal, 18).padding(.vertical, 18)
+                            .padding(.leading, 64)
+                            .padding(.top, 11)
                             .allowsHitTesting(false)
                     }
                 }
+
+                if isSearchVisible {
+                    jsonSearchBar
+                        .padding(.top, 10)
+                        .padding(.trailing, 18)
+                        .transition(.opacity)
+                }
+            }
             Rectangle().fill(Palette.line).frame(height: 1)
             statusBar
+        }
+        .onChange(of: jsonText) { _, _ in
+            if isSearchVisible {
+                recomputeSearchMatches(jumpToNearest: false)
+            }
+        }
+        .onChange(of: searchQuery) { _, _ in
+            recomputeSearchMatches(jumpToNearest: true)
+        }
+        .onChange(of: searchMatchCase) { _, _ in
+            recomputeSearchMatches(jumpToNearest: true)
         }
         .task(id: jsonText) {
             let input = jsonText
@@ -131,44 +219,240 @@ struct ToolboxView: View {
     }
 
     private var toolbar: some View {
-        HStack(spacing: 6) {
-            toolButton("格式化", symbol: "wand.and.stars") { transform { try JSONTool.format($0) } }
-            toolButton("压缩", symbol: "arrow.down.right.and.arrow.up.left") { transform { try JSONTool.minify($0) } }
-            toolButton("字段升序", symbol: "arrow.up.arrow.down") {
+        // Text labels only fit the narrowest window in Chinese (797 pt of 820 pt),
+        // so longer languages fall back to icons instead of being clipped.
+        ViewThatFits(in: .horizontal) {
+            toolbarRow(showsText: true)
+            toolbarRow(showsText: false)
+        }
+        .frame(height: 44)
+        .background(Palette.barBg)
+    }
+
+    private func toolbarRow(showsText: Bool) -> some View {
+        HStack(spacing: 5) {
+            toolButton("格式化", symbol: "wand.and.stars", showsText: showsText) { transform { try JSONTool.format($0) } }
+            toolButton("压缩", symbol: "arrow.down.right.and.arrow.up.left", showsText: showsText) { transform { try JSONTool.minify($0) } }
+            toolButton("字段升序", symbol: "arrow.up", label: "升序", showsText: showsText) {
                 transform { try JSONTool.reorder($0, ascending: true) }
             }
-            toolButton("字段降序", symbol: "arrow.down.arrow.up") {
+            toolButton("字段降序", symbol: "arrow.down", label: "降序", showsText: showsText) {
                 transform { try JSONTool.reorder($0, ascending: false) }
             }
-            toolButton("转义", symbol: "text.quote") {
+            toolButton("转义", symbol: "chevron.left.forwardslash.chevron.right", showsText: showsText) {
                 let escaped = JSONTool.escape(jsonText)
                 setJSON(escaped, status: "已转义")
             }
-            toolButton("去转义", symbol: "text.quote") {
+            toolButton("去转义", symbol: "quote.closing", showsText: showsText) {
                 do {
                     setJSON(try JSONTool.unescape(jsonText), status: "已去转义")
                 } catch {
                     fail(error)
                 }
             }
-            toolButton("删除注释", symbol: "trash") {
+            toolButton("删除注释", symbol: "textformat", label: "去注释", showsText: showsText) {
                 setJSON(JSONTool.stripComments(jsonText), status: "已删除注释")
             }
             Spacer(minLength: 8)
-            toolButton("复制", symbol: "doc.on.doc") {
+            toolButton("搜索", symbol: "magnifyingglass", showsText: showsText, active: isSearchVisible) {
+                if isSearchVisible {
+                    closeSearch()
+                } else {
+                    openSearch()
+                }
+            }
+
+            toolButton("复制", symbol: "doc.on.doc", showsText: showsText) {
                 copyAndClose(jsonText)
             }
-            toolButton("清空", symbol: "xmark") {
+            toolButton("清空", symbol: "xmark", showsText: showsText) {
                 jsonText = ""
                 jsonStatus = nil
                 jsonStatusIsError = false
+                searchMatches = []
+                currentMatchIndex = 0
             }
-            toolButton("下载", symbol: "square.and.arrow.down") { saveJSON() }
+            toolButton("下载", symbol: "square.and.arrow.down", showsText: showsText) { saveJSON() }
         }
-        .buttonStyle(ToolboxChipStyle())
-        .padding(.horizontal, 14)
-        .frame(height: 46)
-        .background(Palette.background)
+        .padding(.horizontal, 12)
+        .frame(height: 44)
+    }
+
+    private var jsonSearchBar: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(Palette.accent)
+
+            TextField(L("搜索 JSON 内容…"), text: $searchQuery)
+                .textFieldStyle(.plain)
+                .font(.system(size: 12, design: .monospaced))
+                .frame(minWidth: 148, maxWidth: 190)
+                .focused($searchInputFocused)
+                .onSubmit {
+                    let shift = NSEvent.modifierFlags.contains(.shift)
+                    stepSearchMatch(forward: !shift)
+                }
+                .onKeyPress(.upArrow) {
+                    stepSearchMatch(forward: false)
+                    return .handled
+                }
+                .onKeyPress(.downArrow) {
+                    stepSearchMatch(forward: true)
+                    return .handled
+                }
+                .onExitCommand {
+                    closeSearch()
+                }
+
+            if !searchQuery.isEmpty {
+                Button {
+                    searchQuery = ""
+                    searchInputFocused = true
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Palette.muted)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(L("清除搜索"))
+            }
+
+            Button {
+                searchMatchCase.toggle()
+            } label: {
+                Text("Aa")
+                    .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                    .foregroundStyle(searchMatchCase ? Palette.accent : Palette.muted)
+                    .frame(width: 24, height: 22)
+                    .background(
+                        searchMatchCase ? Palette.accentSoft : Palette.controlBg,
+                        in: RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    )
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                            .stroke(searchMatchCase ? Palette.accent.opacity(0.45) : Palette.line)
+                    }
+            }
+            .buttonStyle(.plain)
+            .help(L("区分大小写"))
+
+            Text(searchCountLabel)
+                .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                .foregroundStyle(!searchQuery.isEmpty && searchMatches.isEmpty ? Palette.danger : Palette.muted)
+                .frame(minWidth: 44, alignment: .center)
+
+            Rectangle()
+                .fill(Palette.line)
+                .frame(width: 1, height: 16)
+
+            Button {
+                stepSearchMatch(forward: false)
+            } label: {
+                Image(systemName: "chevron.up")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .frame(width: 22, height: 22)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(searchMatches.isEmpty ? Palette.muted.opacity(0.4) : Palette.ink)
+            .disabled(searchMatches.isEmpty)
+            .help("\(L("上一个")) (⇧↩ / ⇧⌘G)")
+
+            Button {
+                stepSearchMatch(forward: true)
+            } label: {
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .frame(width: 22, height: 22)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(searchMatches.isEmpty ? Palette.muted.opacity(0.4) : Palette.ink)
+            .disabled(searchMatches.isEmpty)
+            .help("\(L("下一个")) (↩ / ⌘G)")
+
+            Button {
+                closeSearch()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundStyle(Palette.muted)
+                    .frame(width: 22, height: 22)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("\(L("关闭搜索")) (Esc)")
+        }
+        .padding(.horizontal, 10)
+        .frame(height: 36)
+        .background { PorcelainBarBackground(cornerRadius: 9, shadowRadius: 10, shadowY: 4) }
+    }
+
+    private var searchCountLabel: String {
+        guard !searchQuery.isEmpty else { return "0/0" }
+        guard !searchMatches.isEmpty else { return L("无结果") }
+        let safeIndex = min(max(currentMatchIndex, 0), searchMatches.count - 1)
+        return "\(safeIndex + 1)/\(searchMatches.count)"
+    }
+
+    private func openSearch() {
+        if tab != .json {
+            tab = .json
+        }
+        let candidate = selectedEditorSnippet.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !candidate.isEmpty, !candidate.contains("\n"), candidate.count <= 80 {
+            searchQuery = candidate
+        }
+        isSearchVisible = true
+        recomputeSearchMatches(jumpToNearest: true)
+        searchInputFocused = false
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(30))
+            searchInputFocused = true
+            try? await Task.sleep(for: .milliseconds(15))
+            if let fieldEditor = NSApp.keyWindow?.firstResponder as? NSTextView {
+                fieldEditor.selectAll(nil)
+            }
+        }
+    }
+
+    private func closeSearch() {
+        isSearchVisible = false
+        searchInputFocused = false
+        focusEditorSerial += 1
+    }
+
+    private func recomputeSearchMatches(jumpToNearest: Bool) {
+        let matches = JSONSearchEngine.findMatches(
+            in: jsonText,
+            query: searchQuery,
+            matchCase: searchMatchCase
+        )
+        searchMatches = matches
+        guard !matches.isEmpty else {
+            currentMatchIndex = 0
+            return
+        }
+        if jumpToNearest {
+            currentMatchIndex = JSONSearchEngine.initialMatchIndex(
+                matches: matches,
+                anchorLocation: editorCursorLocation
+            )
+            searchScrollSerial += 1
+        } else if currentMatchIndex >= matches.count {
+            currentMatchIndex = max(0, matches.count - 1)
+        }
+    }
+
+    private func stepSearchMatch(forward: Bool) {
+        guard !searchMatches.isEmpty else { return }
+        currentMatchIndex = JSONSearchEngine.stepIndex(
+            current: currentMatchIndex,
+            count: searchMatches.count,
+            forward: forward
+        )
+        searchScrollSerial += 1
     }
 
     private var statusBar: some View {
@@ -184,7 +468,7 @@ struct ToolboxView: View {
         }
         .padding(.horizontal, 16)
         .frame(height: 34)
-        .background(Palette.panel)
+        .background(Palette.barBg)
     }
 
     // MARK: - Encoding
@@ -192,36 +476,26 @@ struct ToolboxView: View {
     private var encodingPane: some View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
-                HStack(spacing: 4) {
-                    ForEach(EncodingMode.allCases) { mode in
-                        Button {
+                MSnipSegmentedControl(
+                    options: encodingOptions,
+                    selection: Binding(
+                        get: { encodingMode },
+                        set: { mode in
                             guard encodingMode != mode else { return }
                             encodingMode = mode
                             encodingOutput = ""
                             encodingError = nil
                             encodingStatus = nil
-                        } label: {
-                            Text(mode.title)
-                                .font(.system(size: 12, weight: .medium))
-                                .foregroundStyle(encodingMode == mode ? Color.white : Palette.ink)
-                                .padding(.horizontal, 12)
-                                .frame(height: 26)
-                                .background(encodingMode == mode ? Palette.accent : Color.clear,
-                                            in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                                .contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
-                    }
-                }
-                .padding(3)
-                .background(Palette.panel, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 8).stroke(Palette.line))
+                    ),
+                    compact: true
+                )
 
                 Spacer(minLength: 12)
                 Button {
                     runEncoding(decoding: false)
                 } label: {
-                    Label("编码", systemImage: "arrow.right")
+                    Label(L("编码"), systemImage: "arrow.right")
                 }
                 .buttonStyle(ToolboxAccentStyle())
                 .disabled(encodingInput.isEmpty)
@@ -229,7 +503,7 @@ struct ToolboxView: View {
                 Button {
                     runEncoding(decoding: true)
                 } label: {
-                    Label("解码", systemImage: "arrow.left")
+                    Label(L("解码"), systemImage: "arrow.left")
                 }
                 .buttonStyle(ToolboxSecondaryAccentStyle())
                 .disabled(encodingInput.isEmpty)
@@ -237,7 +511,7 @@ struct ToolboxView: View {
                 Button {
                     swapEncoding()
                 } label: {
-                    Label("交换", systemImage: "arrow.left.arrow.right")
+                    Label(L("交换"), systemImage: "arrow.left.arrow.right")
                 }
                 .buttonStyle(ToolboxChipStyle())
                 .disabled(encodingOutput.isEmpty)
@@ -245,13 +519,14 @@ struct ToolboxView: View {
                 Button {
                     clearEncoding()
                 } label: {
-                    Label("清空", systemImage: "xmark")
+                    Label(L("清空"), systemImage: "xmark")
                 }
                 .buttonStyle(ToolboxChipStyle())
                 .disabled(encodingInput.isEmpty && encodingOutput.isEmpty)
             }
             .padding(.horizontal, 16)
-            .frame(height: 52)
+            .frame(height: 48)
+            .background(Palette.barBg)
 
             Rectangle().fill(Palette.line).frame(height: 1)
 
@@ -279,12 +554,12 @@ struct ToolboxView: View {
                 Button("复制结果") {
                     copyAndClose(encodingOutput)
                 }
-                .buttonStyle(ToolboxChipStyle())
+                .buttonStyle(AccentButton())
                 .disabled(encodingOutput.isEmpty)
             }
             .padding(.horizontal, 16)
-            .frame(height: 40)
-            .background(Palette.panel)
+            .frame(height: 44)
+            .background(Palette.barBg)
         }
     }
 
@@ -296,24 +571,18 @@ struct ToolboxView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, 16)
                 .frame(height: 34)
-            TextEditor(text: $encodingInput)
-                .font(.system(size: 12.5, design: .monospaced))
-                .scrollContentBackground(.hidden)
+            PlaceholderTextEditor(
+                text: $encodingInput,
+                placeholder: L("粘贴或输入要编码或解码的内容"),
+                font: .monospacedSystemFont(ofSize: 12.5, weight: .regular),
+                accessibilityLabel: "编码输入"
+            )
                 .padding(.horizontal, 10).padding(.vertical, 8)
                 .background(Palette.panel)
                 .onChange(of: encodingInput) { _, _ in
                     encodingOutput = ""
                     encodingError = nil
                     encodingStatus = nil
-                }
-                .overlay(alignment: .topLeading) {
-                    if encodingInput.isEmpty {
-                        Text("粘贴或输入要编码或解码的内容")
-                            .font(.system(size: 12.5, design: .monospaced))
-                            .foregroundStyle(Palette.muted)
-                            .padding(.horizontal, 16).padding(.vertical, 16)
-                            .allowsHitTesting(false)
-                    }
                 }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -372,10 +641,26 @@ struct ToolboxView: View {
 
     // MARK: - Helpers
 
-    private func toolButton(_ title: String, symbol: String, action: @escaping () -> Void) -> some View {
+    private func toolButton(
+        _ title: String,
+        symbol: String,
+        label: String? = nil,
+        showsText: Bool = true,
+        active: Bool = false,
+        action: @escaping () -> Void
+    ) -> some View {
         Button(action: action) {
-            Label(L(title), systemImage: symbol)
+            if showsText {
+                Label(L(label ?? title), systemImage: symbol)
+                    .font(.system(size: 11.5, weight: .medium))
+            } else {
+                Image(systemName: symbol)
+                    .font(.system(size: 12, weight: .medium))
+            }
         }
+        .buttonStyle(ToolboxChipStyle(active: active, fixedWidth: showsText ? nil : 30))
+        .help(title == "搜索" ? "\(L(title)) (⌘F)" : L(title))
+        .accessibilityLabel(Text(L(title)))
         .disabled(jsonText.isEmpty && title != "清空")
     }
 
@@ -432,19 +717,689 @@ struct ToolboxView: View {
     }
 }
 
+// MARK: - Native Syntax-Highlighted JSON Code Editor
+
+enum JSONEditorPalette {
+    static let editorBackground = Palette.dynamicNSColor(
+        light: NSColor.white,
+        dark: NSColor(srgbRed: 0.098, green: 0.114, blue: 0.141, alpha: 1.0)
+    )
+
+    static let defaultInk = Palette.dynamicNSColor(
+        light: NSColor(srgbRed: 0.122, green: 0.137, blue: 0.157, alpha: 1.0),
+        dark: NSColor(srgbRed: 0.902, green: 0.929, blue: 0.953, alpha: 1.0)
+    )
+
+    static let gutterBackground = Palette.dynamicNSColor(
+        light: NSColor(srgbRed: 0.988, green: 0.991, blue: 0.996, alpha: 1.0),
+        dark: NSColor(srgbRed: 0.086, green: 0.100, blue: 0.125, alpha: 1.0)
+    )
+
+    static let gutterSeparator = Palette.dynamicNSColor(
+        light: NSColor(srgbRed: 0.890, green: 0.910, blue: 0.937, alpha: 1.0),
+        dark: NSColor(srgbRed: 0.176, green: 0.204, blue: 0.251, alpha: 1.0)
+    )
+
+    static let gutterNumber = Palette.dynamicNSColor(
+        light: NSColor(srgbRed: 0.137, green: 0.471, blue: 0.576, alpha: 1.0),
+        dark: NSColor(srgbRed: 0.451, green: 0.506, blue: 0.596, alpha: 1.0)
+    )
+
+    static let gutterActiveNumber = Palette.dynamicNSColor(
+        light: NSColor(srgbRed: 0.059, green: 0.090, blue: 0.165, alpha: 1.0),
+        dark: NSColor(srgbRed: 0.949, green: 0.965, blue: 0.988, alpha: 1.0)
+    )
+
+    static let gutterActiveFill = Palette.dynamicNSColor(
+        light: NSColor(srgbRed: 0.949, green: 0.965, blue: 0.988, alpha: 1.0),
+        dark: NSColor(srgbRed: 0.153, green: 0.180, blue: 0.227, alpha: 1.0)
+    )
+
+    static let gutterActiveBorder = Palette.dynamicNSColor(
+        light: NSColor(srgbRed: 0.800, green: 0.839, blue: 0.898, alpha: 1.0),
+        dark: NSColor(srgbRed: 0.255, green: 0.298, blue: 0.369, alpha: 1.0)
+    )
+
+    static let activeLineBackground = Palette.dynamicNSColor(
+        light: NSColor(srgbRed: 0.047, green: 0.431, blue: 0.953, alpha: 0.036),
+        dark: NSColor(srgbRed: 0.345, green: 0.651, blue: 1.000, alpha: 0.065)
+    )
+
+    static let indentGuide = Palette.dynamicNSColor(
+        light: NSColor(srgbRed: 0.392, green: 0.455, blue: 0.545, alpha: 0.32),
+        dark: NSColor(srgbRed: 0.580, green: 0.639, blue: 0.722, alpha: 0.24)
+    )
+
+    static let braceColor = Palette.dynamicNSColor(
+        light: NSColor(srgbRed: 0.086, green: 0.278, blue: 0.839, alpha: 1.0),
+        dark: NSColor(srgbRed: 0.498, green: 0.729, blue: 1.000, alpha: 1.0)
+    )
+
+    static let keyColor = Palette.dynamicNSColor(
+        light: NSColor(srgbRed: 0.639, green: 0.082, blue: 0.082, alpha: 1.0),
+        dark: NSColor(srgbRed: 1.000, green: 0.482, blue: 0.447, alpha: 1.0)
+    )
+
+    static let stringColor = Palette.dynamicNSColor(
+        light: NSColor(srgbRed: 0.016, green: 0.318, blue: 0.647, alpha: 1.0),
+        dark: NSColor(srgbRed: 0.475, green: 0.753, blue: 1.000, alpha: 1.0)
+    )
+
+    static let numberColor = Palette.dynamicNSColor(
+        light: NSColor(srgbRed: 0.035, green: 0.525, blue: 0.345, alpha: 1.0),
+        dark: NSColor(srgbRed: 0.337, green: 0.827, blue: 0.392, alpha: 1.0)
+    )
+
+    static let booleanColor = Palette.dynamicNSColor(
+        light: NSColor(srgbRed: 0.427, green: 0.157, blue: 0.851, alpha: 1.0),
+        dark: NSColor(srgbRed: 0.824, green: 0.659, blue: 1.000, alpha: 1.0)
+    )
+
+    static let nullColor = Palette.dynamicNSColor(
+        light: NSColor(srgbRed: 0.486, green: 0.227, blue: 0.929, alpha: 1.0),
+        dark: NSColor(srgbRed: 0.753, green: 0.518, blue: 0.988, alpha: 1.0)
+    )
+
+    static let commentColor = Palette.dynamicNSColor(
+        light: NSColor(srgbRed: 0.416, green: 0.451, blue: 0.490, alpha: 1.0),
+        dark: NSColor(srgbRed: 0.545, green: 0.580, blue: 0.620, alpha: 1.0)
+    )
+
+    static let searchMatchBackground = Palette.dynamicNSColor(
+        light: NSColor(srgbRed: 0.992, green: 0.902, blue: 0.541, alpha: 0.85),
+        dark: NSColor(srgbRed: 0.722, green: 0.502, blue: 0.059, alpha: 0.45)
+    )
+
+    static let searchActiveBackground = Palette.dynamicNSColor(
+        light: NSColor(srgbRed: 0.961, green: 0.620, blue: 0.043, alpha: 0.88),
+        dark: NSColor(srgbRed: 0.961, green: 0.620, blue: 0.043, alpha: 0.88)
+    )
+
+    static let searchActiveForeground = NSColor(srgbRed: 0.059, green: 0.075, blue: 0.106, alpha: 1.0)
+
+    static func color(for kind: JSONTokenKind) -> NSColor {
+        switch kind {
+        case .brace: return braceColor
+        case .delimiter: return defaultInk
+        case .key: return keyColor
+        case .string: return stringColor
+        case .number: return numberColor
+        case .boolean: return booleanColor
+        case .null: return nullColor
+        case .comment: return commentColor
+        }
+    }
+}
+
+final class JSONCodeTextView: NSTextView {
+    static let editorFont = NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
+    static let lineHeight: CGFloat = 21
+
+    var indentUnitSpaces: Int = 2
+
+    static var editorParagraphStyle: NSParagraphStyle {
+        let style = NSMutableParagraphStyle()
+        style.minimumLineHeight = lineHeight
+        style.maximumLineHeight = lineHeight
+        return style
+    }
+
+    override func insertTab(_ sender: Any?) {
+        insertText(String(repeating: " ", count: indentUnitSpaces), replacementRange: selectedRange())
+    }
+
+    override func complete(_ sender: Any?) {
+        NotificationCenter.default.post(name: .toolboxEscapeRequested, object: window)
+    }
+
+    override func cancelOperation(_ sender: Any?) {
+        NotificationCenter.default.post(name: .toolboxEscapeRequested, object: window)
+    }
+
+    override func drawBackground(in rect: NSRect) {
+        super.drawBackground(in: rect)
+        guard let layoutManager = layoutManager,
+              let textContainer = textContainer else { return }
+
+        let nsString = string as NSString
+        let totalLength = nsString.length
+        let origin = textContainerOrigin
+
+        // 1. Subtle active-line band when there is no multi-char selection
+        let sel = selectedRange()
+        if sel.length == 0, totalLength > 0 {
+            let clampedLoc = min(sel.location, totalLength)
+            if clampedLoc == totalLength, nsString.character(at: totalLength - 1) == 0x0A {
+                let extra = layoutManager.extraLineFragmentRect
+                if !extra.isEmpty {
+                    let band = NSRect(x: bounds.minX, y: origin.y + extra.minY, width: bounds.width, height: extra.height)
+                    JSONEditorPalette.activeLineBackground.setFill()
+                    band.fill()
+                }
+            } else {
+                let charIndex = min(clampedLoc, max(totalLength - 1, 0))
+                let lineRange = nsString.lineRange(for: NSRange(location: charIndex, length: 0))
+                let glyphRange = layoutManager.glyphRange(forCharacterRange: lineRange, actualCharacterRange: nil)
+                let blockRect = layoutManager.boundingRect(forGlyphRange: glyphRange, in: textContainer)
+                let band = NSRect(x: bounds.minX, y: origin.y + blockRect.minY, width: bounds.width, height: max(blockRect.height, Self.lineHeight))
+                JSONEditorPalette.activeLineBackground.setFill()
+                band.fill()
+            }
+        }
+
+        // 2. Crisp vertical indent guide lines inside { ... } and [ ... ]
+        guard totalLength > 0 else { return }
+        let spaceAdvance = (" " as NSString).size(withAttributes: [.font: Self.editorFont]).width
+        let unitWidth = spaceAdvance * CGFloat(max(indentUnitSpaces, 2))
+        guard unitWidth > 2 else { return }
+
+        let visibleInContainer = rect.offsetBy(dx: -origin.x, dy: -origin.y)
+        let glyphRange = layoutManager.glyphRange(forBoundingRect: visibleInContainer, in: textContainer)
+        let charRange = layoutManager.characterRange(forGlyphRange: glyphRange, actualGlyphRange: nil)
+
+        JSONEditorPalette.indentGuide.setStroke()
+        let path = NSBezierPath()
+        path.lineWidth = 1.0
+
+        var lineStart = nsString.lineRange(for: NSRange(location: charRange.location, length: 0)).location
+        let endLimit = NSMaxRange(charRange)
+        let baseX = origin.x + textContainer.lineFragmentPadding
+
+        while lineStart < endLimit && lineStart < totalLength {
+            let lineRange = nsString.lineRange(for: NSRange(location: lineStart, length: 0))
+            var leadingSpaces = 0
+            var cursor = lineRange.location
+            let lineMax = NSMaxRange(lineRange)
+            while cursor < lineMax {
+                let ch = nsString.character(at: cursor)
+                if ch == 0x20 { leadingSpaces += 1; cursor += 1 }
+                else if ch == 0x09 { leadingSpaces += indentUnitSpaces; cursor += 1 }
+                else { break }
+            }
+            let guideCount = leadingSpaces / max(indentUnitSpaces, 2)
+            if guideCount > 0 {
+                let glyphIdx = layoutManager.glyphIndexForCharacter(at: lineRange.location)
+                let fragRect = layoutManager.lineFragmentRect(forGlyphAt: glyphIdx, effectiveRange: nil, withoutAdditionalLayout: true)
+                for level in 0..<guideCount {
+                    let x = (baseX + 3.0 + CGFloat(level) * unitWidth).rounded(.down) + 0.5
+                    path.move(to: NSPoint(x: x, y: origin.y + fragRect.minY))
+                    path.line(to: NSPoint(x: x, y: origin.y + fragRect.maxY))
+                }
+            }
+            let nextStart = NSMaxRange(lineRange)
+            if nextStart <= lineStart { break }
+            lineStart = nextStart
+        }
+        path.stroke()
+    }
+}
+
+final class JSONLineNumberRulerView: NSRulerView {
+    weak var editorTextView: JSONCodeTextView?
+
+    override var isFlipped: Bool { true }
+
+    init(scrollView: NSScrollView, textView: JSONCodeTextView) {
+        self.editorTextView = textView
+        super.init(scrollView: scrollView, orientation: .verticalRuler)
+        self.clientView = textView
+        self.ruleThickness = 48
+    }
+
+    required init(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func drawHashMarksAndLabels(in rect: NSRect) {
+        JSONEditorPalette.gutterBackground.setFill()
+        bounds.fill()
+
+        JSONEditorPalette.gutterSeparator.setFill()
+        NSRect(x: bounds.maxX - 1, y: bounds.minY, width: 1, height: bounds.height).fill()
+
+        guard let textView = editorTextView,
+              let layoutManager = textView.layoutManager,
+              let textContainer = textView.textContainer else { return }
+
+        let nsString = textView.string as NSString
+        let totalLength = nsString.length
+        let relativePoint = convert(NSPoint.zero, from: textView)
+        let insetY = textView.textContainerOrigin.y
+
+        let regularFont = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .regular)
+        let activeFont = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .semibold)
+
+        if totalLength == 0 {
+            drawLineNumber(
+                1,
+                y: relativePoint.y + insetY,
+                height: JSONCodeTextView.lineHeight,
+                active: true,
+                regularFont: regularFont,
+                activeFont: activeFont
+            )
+            return
+        }
+
+        let selectedLoc = min(textView.selectedRange().location, totalLength)
+        let activeLineStart: Int
+        let onTrailingEmptyLine = selectedLoc == totalLength && nsString.character(at: totalLength - 1) == 0x0A
+        if onTrailingEmptyLine {
+            activeLineStart = totalLength
+        } else {
+            activeLineStart = nsString.lineRange(for: NSRange(location: min(selectedLoc, totalLength - 1), length: 0)).location
+        }
+
+        let visibleRect = textView.visibleRect.offsetBy(
+            dx: -textView.textContainerOrigin.x,
+            dy: -textView.textContainerOrigin.y
+        )
+        let visibleGlyphRange = layoutManager.glyphRange(forBoundingRect: visibleRect, in: textContainer)
+        let visibleCharRange = layoutManager.characterRange(forGlyphRange: visibleGlyphRange, actualGlyphRange: nil)
+
+        // Count logical lines up to visibleCharRange.location
+        var lineNumber = 1
+        var scanIndex = 0
+        let firstVisibleLineStart = nsString.lineRange(for: NSRange(location: visibleCharRange.location, length: 0)).location
+        while scanIndex < firstVisibleLineStart {
+            let r = nsString.lineRange(for: NSRange(location: scanIndex, length: 0))
+            lineNumber += 1
+            let next = NSMaxRange(r)
+            if next <= scanIndex { break }
+            scanIndex = next
+        }
+
+        var lineStart = firstVisibleLineStart
+        let visibleEnd = NSMaxRange(visibleCharRange)
+        while lineStart < totalLength && lineStart <= visibleEnd {
+            let lineRange = nsString.lineRange(for: NSRange(location: lineStart, length: 0))
+            if lineStart < totalLength {
+                let glyphIndex = layoutManager.glyphIndexForCharacter(at: lineRange.location)
+                let fragRect = layoutManager.lineFragmentRect(forGlyphAt: glyphIndex, effectiveRange: nil, withoutAdditionalLayout: true)
+                let y = relativePoint.y + insetY + fragRect.minY
+                let isActive = !onTrailingEmptyLine && lineRange.location == activeLineStart
+                drawLineNumber(
+                    lineNumber,
+                    y: y,
+                    height: fragRect.height,
+                    active: isActive,
+                    regularFont: regularFont,
+                    activeFont: activeFont
+                )
+            }
+            lineNumber += 1
+            let next = NSMaxRange(lineRange)
+            if next <= lineStart { break }
+            lineStart = next
+        }
+
+        if nsString.character(at: totalLength - 1) == 0x0A {
+            let extra = layoutManager.extraLineFragmentRect
+            if !extra.isEmpty {
+                let y = relativePoint.y + insetY + extra.minY
+                if y <= bounds.maxY && y + extra.height >= bounds.minY {
+                    drawLineNumber(
+                        lineNumber,
+                        y: y,
+                        height: extra.height,
+                        active: onTrailingEmptyLine,
+                        regularFont: regularFont,
+                        activeFont: activeFont
+                    )
+                }
+            }
+        }
+
+        let neededThickness: CGFloat = lineNumber >= 10000 ? 60 : lineNumber >= 1000 ? 54 : 48
+        if abs(ruleThickness - neededThickness) > 0.5 {
+            ruleThickness = neededThickness
+        }
+    }
+
+    private func drawLineNumber(_ number: Int,
+                                y: CGFloat,
+                                height: CGFloat,
+                                active: Bool,
+                                regularFont: NSFont,
+                                activeFont: NSFont) {
+        if active {
+            let cellRect = NSRect(x: 2.5, y: y + 0.5, width: bounds.width - 6, height: max(height - 1, 18))
+            let cellPath = NSBezierPath(roundedRect: cellRect, xRadius: 3, yRadius: 3)
+            JSONEditorPalette.gutterActiveFill.setFill()
+            cellPath.fill()
+            JSONEditorPalette.gutterActiveBorder.setStroke()
+            cellPath.lineWidth = 1
+            cellPath.stroke()
+        }
+
+        let label = "\(number)" as NSString
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: active ? activeFont : regularFont,
+            .foregroundColor: active ? JSONEditorPalette.gutterActiveNumber : JSONEditorPalette.gutterNumber
+        ]
+        let size = label.size(withAttributes: attrs)
+        let drawX = max(6, bounds.width - 13 - size.width)
+        let drawY = y + (height - size.height) / 2
+        label.draw(at: NSPoint(x: drawX, y: drawY), withAttributes: attrs)
+    }
+}
+
+struct JSONCodeEditor: NSViewRepresentable {
+    @Binding var text: String
+    let appearanceMode: AppAppearanceMode
+    let searchMatches: [NSRange]
+    let activeMatchIndex: Int?
+    let scrollSerial: Int
+    let focusEditorSerial: Int
+    let onSelectionChange: (_ cursorLocation: Int, _ selectedSnippet: String) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(parent: self)
+    }
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let scrollView = NSScrollView()
+        // The ruler is a direct subview of the scroll view, outside the clipping
+        // clip view, so the scroll view itself has to clip.
+        scrollView.clipsToBounds = true
+        scrollView.appearance = appearanceMode.nsAppearance
+        scrollView.hasVerticalScroller = true
+        scrollView.hasHorizontalScroller = false
+        scrollView.autohidesScrollers = true
+        scrollView.borderType = .noBorder
+        scrollView.drawsBackground = true
+        scrollView.backgroundColor = JSONEditorPalette.editorBackground
+
+        let contentSize = scrollView.contentSize
+        let textStorage = NSTextStorage()
+        let layoutManager = NSLayoutManager()
+        textStorage.addLayoutManager(layoutManager)
+
+        let textContainer = NSTextContainer(containerSize: NSSize(width: contentSize.width, height: .greatestFiniteMagnitude))
+        textContainer.widthTracksTextView = true
+        textContainer.lineFragmentPadding = 8
+        layoutManager.addTextContainer(textContainer)
+
+        let textView = JSONCodeTextView(frame: NSRect(origin: .zero, size: contentSize), textContainer: textContainer)
+        textView.minSize = NSSize(width: 0, height: contentSize.height)
+        textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        textView.isVerticallyResizable = true
+        textView.isHorizontallyResizable = false
+        textView.autoresizingMask = [.width]
+        textView.isEditable = true
+        textView.isSelectable = true
+        textView.isRichText = false
+        textView.importsGraphics = false
+        textView.allowsUndo = true
+        textView.usesFindBar = false
+        textView.isAutomaticQuoteSubstitutionEnabled = false
+        textView.isAutomaticDashSubstitutionEnabled = false
+        textView.isAutomaticTextReplacementEnabled = false
+        textView.isAutomaticSpellingCorrectionEnabled = false
+        textView.font = JSONCodeTextView.editorFont
+        textView.defaultParagraphStyle = JSONCodeTextView.editorParagraphStyle
+        textView.textColor = JSONEditorPalette.defaultInk
+        textView.insertionPointColor = Palette.dynamicNSColor(
+            light: NSColor(srgbRed: 0.047, green: 0.431, blue: 0.953, alpha: 1.0),
+            dark: NSColor(srgbRed: 0.345, green: 0.651, blue: 1.000, alpha: 1.0)
+        )
+        textView.backgroundColor = JSONEditorPalette.editorBackground
+        textView.drawsBackground = true
+        textView.textContainerInset = NSSize(width: 8, height: 10)
+        textView.typingAttributes = [
+            .font: JSONCodeTextView.editorFont,
+            .foregroundColor: JSONEditorPalette.defaultInk,
+            .paragraphStyle: JSONCodeTextView.editorParagraphStyle
+        ]
+        textView.delegate = context.coordinator
+
+        scrollView.documentView = textView
+
+        let ruler = JSONLineNumberRulerView(scrollView: scrollView, textView: textView)
+        scrollView.verticalRulerView = ruler
+        scrollView.hasVerticalRuler = true
+        scrollView.rulersVisible = true
+
+        scrollView.contentView.postsBoundsChangedNotifications = true
+        context.coordinator.attach(textView: textView, rulerView: ruler, clipView: scrollView.contentView)
+        context.coordinator.setTextIfNeeded(text)
+        context.coordinator.applyHighlights(matches: searchMatches, activeIndex: activeMatchIndex)
+        return scrollView
+    }
+
+    func updateNSView(_ scrollView: NSScrollView, context: Context) {
+        context.coordinator.parent = self
+        if scrollView.appearance != appearanceMode.nsAppearance {
+            scrollView.appearance = appearanceMode.nsAppearance
+        }
+        let textChanged = context.coordinator.setTextIfNeeded(text)
+        let matchesChanged = context.coordinator.lastMatches != searchMatches ||
+            context.coordinator.lastActiveIndex != activeMatchIndex ||
+            context.coordinator.lastAppearance != appearanceMode
+
+        if textChanged || matchesChanged {
+            context.coordinator.lastAppearance = appearanceMode
+            context.coordinator.applyHighlights(matches: searchMatches, activeIndex: activeMatchIndex)
+        }
+
+        if context.coordinator.lastScrollSerial != scrollSerial {
+            context.coordinator.lastScrollSerial = scrollSerial
+            context.coordinator.scrollToActiveMatch(matches: searchMatches, activeIndex: activeMatchIndex)
+        }
+
+        if context.coordinator.lastFocusEditorSerial != focusEditorSerial {
+            context.coordinator.lastFocusEditorSerial = focusEditorSerial
+            if let textView = context.coordinator.textView {
+                textView.window?.makeFirstResponder(textView)
+            }
+        }
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, NSTextViewDelegate {
+        var parent: JSONCodeEditor
+        weak var textView: JSONCodeTextView?
+        weak var rulerView: JSONLineNumberRulerView?
+        var isUpdatingProgrammatically = false
+        var lastMatches: [NSRange] = []
+        var lastActiveIndex: Int?
+        var lastAppearance: AppAppearanceMode = .system
+        var lastScrollSerial: Int = 0
+        var lastFocusEditorSerial: Int = 0
+        private var highlightTask: Task<Void, Never>?
+
+        init(parent: JSONCodeEditor) {
+            self.parent = parent
+            self.lastAppearance = parent.appearanceMode
+            self.lastScrollSerial = parent.scrollSerial
+            self.lastFocusEditorSerial = parent.focusEditorSerial
+        }
+
+        func attach(textView: JSONCodeTextView, rulerView: JSONLineNumberRulerView, clipView: NSClipView) {
+            self.textView = textView
+            self.rulerView = rulerView
+            NotificationCenter.default.addObserver(
+                self,
+                selector: #selector(clipBoundsDidChange(_:)),
+                name: NSView.boundsDidChangeNotification,
+                object: clipView
+            )
+        }
+
+        @objc private func clipBoundsDidChange(_ notification: Notification) {
+            rulerView?.needsDisplay = true
+            textView?.needsDisplay = true
+        }
+
+        @discardableResult
+        func setTextIfNeeded(_ newText: String) -> Bool {
+            guard let textView, textView.string != newText else { return false }
+            isUpdatingProgrammatically = true
+            let previousSelected = textView.selectedRange()
+            textView.string = newText
+            if let storage = textView.textStorage, storage.length > 0 {
+                storage.addAttributes([
+                    .font: JSONCodeTextView.editorFont,
+                    .foregroundColor: JSONEditorPalette.defaultInk,
+                    .paragraphStyle: JSONCodeTextView.editorParagraphStyle
+                ], range: NSRange(location: 0, length: storage.length))
+            }
+            let clampedLocation = min(previousSelected.location, (newText as NSString).length)
+            textView.setSelectedRange(NSRange(location: clampedLocation, length: 0))
+            textView.indentUnitSpaces = JSONSyntaxLexer.detectIndentUnit(in: newText)
+            isUpdatingProgrammatically = false
+            rulerView?.needsDisplay = true
+            textView.needsDisplay = true
+            return true
+        }
+
+        func textDidChange(_ notification: Notification) {
+            guard !isUpdatingProgrammatically, let textView else { return }
+            let updated = textView.string
+            if let storage = textView.textStorage, storage.length > 0, !textView.hasMarkedText() {
+                storage.addAttributes([
+                    .font: JSONCodeTextView.editorFont,
+                    .paragraphStyle: JSONCodeTextView.editorParagraphStyle
+                ], range: NSRange(location: 0, length: storage.length))
+            }
+            textView.indentUnitSpaces = JSONSyntaxLexer.detectIndentUnit(in: updated)
+            parent.text = updated
+            rulerView?.needsDisplay = true
+            textView.needsDisplay = true
+
+            highlightTask?.cancel()
+            if updated.utf16.count <= 120_000 {
+                applyHighlights(matches: parent.searchMatches, activeIndex: parent.activeMatchIndex)
+            } else {
+                highlightTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .milliseconds(120))
+                    guard let self, !Task.isCancelled else { return }
+                    self.applyHighlights(matches: self.parent.searchMatches, activeIndex: self.parent.activeMatchIndex)
+                }
+            }
+        }
+
+        func textViewDidChangeSelection(_ notification: Notification) {
+            guard let textView else { return }
+            rulerView?.needsDisplay = true
+            textView.needsDisplay = true
+            let sel = textView.selectedRange()
+            let ns = textView.string as NSString
+            let snippet: String
+            if sel.length > 0, sel.length <= 120, NSMaxRange(sel) <= ns.length {
+                snippet = ns.substring(with: sel)
+            } else {
+                snippet = ""
+            }
+            let cursorLoc = sel.location
+            DispatchQueue.main.async { [weak self] in
+                self?.parent.onSelectionChange(cursorLoc, snippet)
+            }
+        }
+
+        func applyHighlights(matches: [NSRange], activeIndex: Int?) {
+            lastMatches = matches
+            lastActiveIndex = activeIndex
+            guard let textView,
+                  let layoutManager = textView.layoutManager else { return }
+            let nsString = textView.string as NSString
+            let fullLength = nsString.length
+            let fullRange = NSRange(location: 0, length: fullLength)
+            guard fullLength > 0 else {
+                rulerView?.needsDisplay = true
+                textView.needsDisplay = true
+                return
+            }
+
+            layoutManager.removeTemporaryAttribute(.foregroundColor, forCharacterRange: fullRange)
+            layoutManager.removeTemporaryAttribute(.backgroundColor, forCharacterRange: fullRange)
+
+            // Syntax highlight tokens (skip huge > 500KB blobs to keep editing instant)
+            if fullLength <= 500_000 {
+                let tokens = JSONSyntaxLexer.tokenize(textView.string)
+                for token in tokens where NSMaxRange(token.range) <= fullLength {
+                    layoutManager.addTemporaryAttribute(
+                        .foregroundColor,
+                        value: JSONEditorPalette.color(for: token.kind),
+                        forCharacterRange: token.range
+                    )
+                }
+            }
+
+            // Search match highlights
+            for (idx, matchRange) in matches.enumerated() where NSMaxRange(matchRange) <= fullLength {
+                let isCurrent = (idx == activeIndex)
+                layoutManager.addTemporaryAttribute(
+                    .backgroundColor,
+                    value: isCurrent ? JSONEditorPalette.searchActiveBackground : JSONEditorPalette.searchMatchBackground,
+                    forCharacterRange: matchRange
+                )
+                if isCurrent {
+                    layoutManager.addTemporaryAttribute(
+                        .foregroundColor,
+                        value: JSONEditorPalette.searchActiveForeground,
+                        forCharacterRange: matchRange
+                    )
+                }
+            }
+
+            rulerView?.needsDisplay = true
+            textView.needsDisplay = true
+        }
+
+        func scrollToActiveMatch(matches: [NSRange], activeIndex: Int?) {
+            guard let textView,
+                  let layoutManager = textView.layoutManager,
+                  let textContainer = textView.textContainer,
+                  let activeIndex,
+                  activeIndex >= 0,
+                  activeIndex < matches.count else { return }
+            let range = matches[activeIndex]
+            let fullLength = (textView.string as NSString).length
+            guard NSMaxRange(range) <= fullLength else { return }
+            isUpdatingProgrammatically = true
+            textView.setSelectedRange(NSRange(location: range.location, length: 0))
+            isUpdatingProgrammatically = false
+            rulerView?.needsDisplay = true
+            textView.needsDisplay = true
+            let glyphRange = layoutManager.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
+            let glyphRect = layoutManager.boundingRect(forGlyphRange: glyphRange, in: textContainer)
+            let origin = textView.textContainerOrigin
+            let targetRect = glyphRect
+                .offsetBy(dx: origin.x, dy: origin.y)
+                .insetBy(dx: 0, dy: -28)
+                .intersection(textView.bounds)
+            if !targetRect.isNull && !targetRect.isEmpty {
+                textView.scrollToVisible(targetRect)
+            } else {
+                textView.scrollRangeToVisible(range)
+            }
+        }
+    }
+}
+
 private struct ToolboxChipStyle: ButtonStyle {
     @Environment(\.isEnabled) private var isEnabled
+    var active = false
+    var fixedWidth: CGFloat?
     @StoredState private var hovered = false
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .font(.system(size: 11.5, weight: .medium))
-            .foregroundStyle(Palette.ink)
-            .padding(.horizontal, 9)
-            .frame(height: 27)
-            .background(configuration.isPressed ? Palette.line : hovered ? Palette.accentSoft : Palette.panel,
-                        in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 6).stroke(Palette.line))
+            .foregroundStyle(active ? Palette.accent : Palette.ink)
+            .padding(.horizontal, fixedWidth == nil ? 8 : 0)
+            .frame(width: fixedWidth, height: 27)
+            .background(
+                active ? Palette.accentSoft
+                    : configuration.isPressed ? Palette.line
+                    : hovered ? Palette.controlHover : Palette.controlBg,
+                in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .stroke(active ? Palette.accent.opacity(0.45) : Palette.line)
+            )
             .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
             .opacity(isEnabled ? 1 : 0.4)
             .onHover { hovered = $0 }

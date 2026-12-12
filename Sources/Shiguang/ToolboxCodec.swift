@@ -183,6 +183,249 @@ enum JSONTool {
     }
 }
 
+// MARK: - JSON Syntax Highlighting & Search
+
+enum JSONTokenKind: Equatable {
+    case brace       // { } [ ]
+    case delimiter   // : ,
+    case key         // "fieldName" followed by :
+    case string      // "stringValue"
+    case number      // -12.34e+5
+    case boolean     // true, false
+    case null        // null
+    case comment     // // or /* */
+}
+
+struct JSONSyntaxToken: Equatable {
+    let kind: JSONTokenKind
+    let range: NSRange
+}
+
+enum JSONSyntaxLexer {
+    static func tokenize(_ text: String) -> [JSONSyntaxToken] {
+        let units = Array(text.utf16)
+        let count = units.count
+        guard count > 0 else { return [] }
+
+        var tokens: [JSONSyntaxToken] = []
+        tokens.reserveCapacity(min(count / 4, 4096))
+        var index = 0
+
+        while index < count {
+            let u = units[index]
+            if u == 0x20 || u == 0x09 || u == 0x0A || u == 0x0D {
+                index += 1
+                continue
+            }
+            if u == 0x7B || u == 0x7D || u == 0x5B || u == 0x5D {
+                tokens.append(JSONSyntaxToken(kind: .brace, range: NSRange(location: index, length: 1)))
+                index += 1
+                continue
+            }
+            if u == 0x3A || u == 0x2C {
+                tokens.append(JSONSyntaxToken(kind: .delimiter, range: NSRange(location: index, length: 1)))
+                index += 1
+                continue
+            }
+            if u == 0x22 {
+                let start = index
+                index += 1
+                while index < count {
+                    let ch = units[index]
+                    if ch == 0x5C {
+                        index = min(index + 2, count)
+                        continue
+                    }
+                    if ch == 0x22 {
+                        index += 1
+                        break
+                    }
+                    if ch == 0x0A || ch == 0x0D {
+                        break
+                    }
+                    index += 1
+                }
+                let isKey = followedByColon(units: units, from: index)
+                tokens.append(JSONSyntaxToken(
+                    kind: isKey ? .key : .string,
+                    range: NSRange(location: start, length: index - start)
+                ))
+                continue
+            }
+            if u == 0x2F, index + 1 < count {
+                let next = units[index + 1]
+                if next == 0x2F {
+                    let start = index
+                    index += 2
+                    while index < count, units[index] != 0x0A, units[index] != 0x0D {
+                        index += 1
+                    }
+                    tokens.append(JSONSyntaxToken(kind: .comment, range: NSRange(location: start, length: index - start)))
+                    continue
+                }
+                if next == 0x2A {
+                    let start = index
+                    index += 2
+                    while index < count {
+                        if units[index] == 0x2A, index + 1 < count, units[index + 1] == 0x2F {
+                            index += 2
+                            break
+                        }
+                        index += 1
+                    }
+                    tokens.append(JSONSyntaxToken(kind: .comment, range: NSRange(location: start, length: index - start)))
+                    continue
+                }
+            }
+            if u == 0x2D || (u >= 0x30 && u <= 0x39) {
+                let start = index
+                index += 1
+                while index < count {
+                    let ch = units[index]
+                    let isNumPart = (ch >= 0x30 && ch <= 0x39)
+                        || ch == 0x2E || ch == 0x65 || ch == 0x45
+                        || ch == 0x2B || ch == 0x2D
+                    if isNumPart {
+                        index += 1
+                    } else {
+                        break
+                    }
+                }
+                if index > start + 1 || (u >= 0x30 && u <= 0x39) {
+                    tokens.append(JSONSyntaxToken(kind: .number, range: NSRange(location: start, length: index - start)))
+                }
+                continue
+            }
+            if matchKeyword([0x74, 0x72, 0x75, 0x65], in: units, at: index) {
+                tokens.append(JSONSyntaxToken(kind: .boolean, range: NSRange(location: index, length: 4)))
+                index += 4
+                continue
+            }
+            if matchKeyword([0x66, 0x61, 0x6C, 0x73, 0x65], in: units, at: index) {
+                tokens.append(JSONSyntaxToken(kind: .boolean, range: NSRange(location: index, length: 5)))
+                index += 5
+                continue
+            }
+            if matchKeyword([0x6E, 0x75, 0x6C, 0x6C], in: units, at: index) {
+                tokens.append(JSONSyntaxToken(kind: .null, range: NSRange(location: index, length: 4)))
+                index += 4
+                continue
+            }
+
+            index += 1
+        }
+        return tokens
+    }
+
+    /// Detects whether a formatted JSON document uses 2-space or 4-space indentation
+    /// so vertical indent guides render one clean line per nesting level.
+    static func detectIndentUnit(in text: String) -> Int {
+        var minPositiveIndent = Int.max
+        var inspectedLines = 0
+        for line in text.split(separator: "\n", omittingEmptySubsequences: true) {
+            var spaces = 0
+            for ch in line {
+                if ch == " " { spaces += 1 }
+                else if ch == "\t" { spaces += 4 }
+                else { break }
+            }
+            if spaces > 0 {
+                minPositiveIndent = min(minPositiveIndent, spaces)
+            }
+            inspectedLines += 1
+            if inspectedLines >= 64 { break }
+        }
+        if minPositiveIndent >= 4 && minPositiveIndent != Int.max {
+            return 4
+        }
+        return 2
+    }
+
+    private static func followedByColon(units: [UInt16], from start: Int) -> Bool {
+        var cursor = start
+        let count = units.count
+        while cursor < count {
+            let u = units[cursor]
+            if u == 0x20 || u == 0x09 || u == 0x0A || u == 0x0D {
+                cursor += 1
+                continue
+            }
+            if u == 0x2F, cursor + 1 < count {
+                if units[cursor + 1] == 0x2F {
+                    cursor += 2
+                    while cursor < count, units[cursor] != 0x0A, units[cursor] != 0x0D { cursor += 1 }
+                    continue
+                }
+                if units[cursor + 1] == 0x2A {
+                    cursor += 2
+                    while cursor < count {
+                        if units[cursor] == 0x2A, cursor + 1 < count, units[cursor + 1] == 0x2F {
+                            cursor += 2
+                            break
+                        }
+                        cursor += 1
+                    }
+                    continue
+                }
+            }
+            return u == 0x3A
+        }
+        return false
+    }
+
+    private static func matchKeyword(_ word: [UInt16], in units: [UInt16], at start: Int) -> Bool {
+        let end = start + word.count
+        guard end <= units.count else { return false }
+        for offset in 0..<word.count where units[start + offset] != word[offset] {
+            return false
+        }
+        if start > 0 && isIdentifierUnit(units[start - 1]) { return false }
+        if end < units.count && isIdentifierUnit(units[end]) { return false }
+        return true
+    }
+
+    private static func isIdentifierUnit(_ u: UInt16) -> Bool {
+        (u >= 0x30 && u <= 0x39) || (u >= 0x41 && u <= 0x5A) || (u >= 0x61 && u <= 0x7A) || u == 0x5F
+    }
+}
+
+enum JSONSearchEngine {
+    static func findMatches(in text: String, query: String, matchCase: Bool) -> [NSRange] {
+        guard !query.isEmpty, !text.isEmpty else { return [] }
+        let nsText = text as NSString
+        let totalLength = nsText.length
+        let options: NSString.CompareOptions = matchCase ? [.literal] : [.caseInsensitive]
+        var results: [NSRange] = []
+        var searchRange = NSRange(location: 0, length: totalLength)
+        while searchRange.location < totalLength {
+            let found = nsText.range(of: query, options: options, range: searchRange)
+            guard found.location != NSNotFound, found.length > 0 else { break }
+            results.append(found)
+            let nextLocation = found.location + found.length
+            guard nextLocation <= totalLength else { break }
+            searchRange = NSRange(location: nextLocation, length: totalLength - nextLocation)
+        }
+        return results
+    }
+
+    static func initialMatchIndex(matches: [NSRange], anchorLocation: Int) -> Int {
+        guard !matches.isEmpty else { return 0 }
+        if let index = matches.firstIndex(where: { $0.location >= anchorLocation }) {
+            return index
+        }
+        return 0
+    }
+
+    static func stepIndex(current: Int, count: Int, forward: Bool) -> Int {
+        guard count > 0 else { return 0 }
+        let clamped = min(max(current, 0), count - 1)
+        if forward {
+            return (clamped + 1) % count
+        }
+        return (clamped - 1 + count) % count
+    }
+}
+
 // MARK: - Encoding
 
 enum EncodingMode: String, CaseIterable, Identifiable {
@@ -233,6 +476,259 @@ struct LauncherCodecRequest: Equatable {
         // The two supported encoders accept any Swift string.
         let encoded = (try? EncodingTool.convert(input, mode: mode, decoding: false)) ?? ""
         return (encoded, Result { try EncodingTool.convert(input, mode: mode, decoding: true) })
+    }
+}
+
+// MARK: - Launcher Color & Timestamp Helpers
+
+struct LauncherColorPreview: Equatable {
+    struct Item: Equatable, Identifiable {
+        let label: String
+        let value: String
+        var id: String { label }
+    }
+
+    let red: Int
+    let green: Int
+    let blue: Int
+    let alpha: Double
+
+    var redFraction: Double { Double(red) / 255.0 }
+    var greenFraction: Double { Double(green) / 255.0 }
+    var blueFraction: Double { Double(blue) / 255.0 }
+
+    var hexString: String {
+        if alpha < 0.999 {
+            let alphaByte = Int((alpha * 255.0).rounded()).clamped(to: 0...255)
+            return String(format: "#%02X%02X%02X%02X", red, green, blue, alphaByte)
+        }
+        return String(format: "#%02X%02X%02X", red, green, blue)
+    }
+
+    var rgbString: String {
+        if alpha < 0.999 {
+            return "rgba(\(red), \(green), \(blue), \(Self.formatAlpha(alpha)))"
+        }
+        return "rgb(\(red), \(green), \(blue))"
+    }
+
+    var hslString: String {
+        let (h, s, l) = Self.rgbToHSL(r: red, g: green, b: blue)
+        if alpha < 0.999 {
+            return "hsla(\(h), \(s)%, \(l)%, \(Self.formatAlpha(alpha)))"
+        }
+        return "hsl(\(h), \(s)%, \(l)%)"
+    }
+
+    var items: [Item] {
+        [
+            Item(label: "HEX", value: hexString),
+            Item(label: "RGB", value: rgbString),
+            Item(label: "HSL", value: hslString)
+        ]
+    }
+
+    static func parse(_ raw: String) -> Self? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.hasPrefix("#") {
+            return parseHex(String(trimmed.dropFirst()))
+        }
+        let lower = trimmed.lowercased()
+        if lower.hasPrefix("rgb(") || lower.hasPrefix("rgba(") {
+            return parseRGBFunction(lower)
+        }
+        if lower.hasPrefix("hsl(") || lower.hasPrefix("hsla(") {
+            return parseHSLFunction(lower)
+        }
+        return nil
+    }
+
+    private static func parseHex(_ digits: String) -> Self? {
+        let expanded: String
+        switch digits.count {
+        case 3:
+            expanded = digits.map { "\($0)\($0)" }.joined() + "FF"
+        case 6:
+            expanded = digits + "FF"
+        case 8:
+            expanded = digits
+        default:
+            return nil
+        }
+        guard expanded.unicodeScalars.allSatisfy({
+            (0x30...0x39).contains($0.value) ||
+            (0x41...0x46).contains($0.value) ||
+            (0x61...0x66).contains($0.value)
+        }) else { return nil }
+        let chars = Array(expanded)
+        guard let r = Int(String(chars[0...1]), radix: 16),
+              let g = Int(String(chars[2...3]), radix: 16),
+              let b = Int(String(chars[4...5]), radix: 16),
+              let a = Int(String(chars[6...7]), radix: 16) else { return nil }
+        return Self(red: r, green: g, blue: b, alpha: Double(a) / 255.0)
+    }
+
+    private static func parseRGBFunction(_ lower: String) -> Self? {
+        guard let open = lower.firstIndex(of: "("),
+              lower.hasSuffix(")") else { return nil }
+        let hasAlpha = lower.hasPrefix("rgba(")
+        let body = lower[lower.index(after: open)..<lower.index(before: lower.endIndex)]
+        let tokens = body.split { $0 == "," || $0 == "/" || $0.isWhitespace }
+            .map(String.init)
+            .filter { !$0.isEmpty }
+        guard tokens.count == (hasAlpha ? 4 : 3),
+              let r = Int(tokens[0]), (0...255).contains(r),
+              let g = Int(tokens[1]), (0...255).contains(g),
+              let b = Int(tokens[2]), (0...255).contains(b) else { return nil }
+        var alpha = 1.0
+        if hasAlpha {
+            guard let parsedAlpha = parseAlphaToken(tokens[3]) else { return nil }
+            alpha = parsedAlpha
+        }
+        return Self(red: r, green: g, blue: b, alpha: alpha)
+    }
+
+    private static func parseHSLFunction(_ lower: String) -> Self? {
+        guard let open = lower.firstIndex(of: "("),
+              lower.hasSuffix(")") else { return nil }
+        let hasAlpha = lower.hasPrefix("hsla(")
+        let body = lower[lower.index(after: open)..<lower.index(before: lower.endIndex)]
+        let tokens = body.split { $0 == "," || $0 == "/" || $0.isWhitespace }
+            .map(String.init)
+            .filter { !$0.isEmpty }
+        guard tokens.count == (hasAlpha ? 4 : 3),
+              let h = Double(tokens[0].replacingOccurrences(of: "deg", with: "")),
+              (0...360).contains(h),
+              tokens[1].hasSuffix("%"),
+              let s = Double(tokens[1].dropLast()), (0...100).contains(s),
+              tokens[2].hasSuffix("%"),
+              let l = Double(tokens[2].dropLast()), (0...100).contains(l) else { return nil }
+        var alpha = 1.0
+        if hasAlpha {
+            guard let parsedAlpha = parseAlphaToken(tokens[3]) else { return nil }
+            alpha = parsedAlpha
+        }
+        let (r, g, b) = hslToRGB(h: h, s: s / 100.0, l: l / 100.0)
+        return Self(red: r, green: g, blue: b, alpha: alpha)
+    }
+
+    private static func parseAlphaToken(_ token: String) -> Double? {
+        if token.hasSuffix("%"), let pct = Double(token.dropLast()), (0...100).contains(pct) {
+            return pct / 100.0
+        }
+        guard let value = Double(token), (0...1).contains(value) else { return nil }
+        return value
+    }
+
+    private static func formatAlpha(_ alpha: Double) -> String {
+        let rounded = (alpha * 100).rounded() / 100
+        if rounded == rounded.rounded() {
+            return String(Int(rounded))
+        }
+        var text = String(format: "%.2f", rounded)
+        while text.hasSuffix("0") { text.removeLast() }
+        return text
+    }
+
+    private static func rgbToHSL(r: Int, g: Int, b: Int) -> (Int, Int, Int) {
+        let rf = Double(r) / 255.0
+        let gf = Double(g) / 255.0
+        let bf = Double(b) / 255.0
+        let maxC = max(rf, gf, bf)
+        let minC = min(rf, gf, bf)
+        let delta = maxC - minC
+        let l = (maxC + minC) / 2.0
+        guard delta > 0.00001 else {
+            return (0, 0, Int((l * 100.0).rounded()))
+        }
+        let s = delta / (1.0 - abs(2.0 * l - 1.0))
+        var hue: Double
+        if maxC == rf {
+            hue = ((gf - bf) / delta).truncatingRemainder(dividingBy: 6.0)
+        } else if maxC == gf {
+            hue = ((bf - rf) / delta) + 2.0
+        } else {
+            hue = ((rf - gf) / delta) + 4.0
+        }
+        hue *= 60.0
+        if hue < 0 { hue += 360.0 }
+        return (
+            Int(hue.rounded()) % 360,
+            Int((s * 100.0).rounded()).clamped(to: 0...100),
+            Int((l * 100.0).rounded()).clamped(to: 0...100)
+        )
+    }
+
+    private static func hslToRGB(h: Double, s: Double, l: Double) -> (Int, Int, Int) {
+        let c = (1.0 - abs(2.0 * l - 1.0)) * s
+        let hPrime = (h.truncatingRemainder(dividingBy: 360.0)) / 60.0
+        let x = c * (1.0 - abs(hPrime.truncatingRemainder(dividingBy: 2.0) - 1.0))
+        let (r1, g1, b1): (Double, Double, Double)
+        switch hPrime {
+        case 0..<1: (r1, g1, b1) = (c, x, 0)
+        case 1..<2: (r1, g1, b1) = (x, c, 0)
+        case 2..<3: (r1, g1, b1) = (0, c, x)
+        case 3..<4: (r1, g1, b1) = (0, x, c)
+        case 4..<5: (r1, g1, b1) = (x, 0, c)
+        default:    (r1, g1, b1) = (c, 0, x)
+        }
+        let m = l - c / 2.0
+        return (
+            Int(((r1 + m) * 255.0).rounded()).clamped(to: 0...255),
+            Int(((g1 + m) * 255.0).rounded()).clamped(to: 0...255),
+            Int(((b1 + m) * 255.0).rounded()).clamped(to: 0...255)
+        )
+    }
+}
+
+struct LauncherTimestampPreview: Equatable {
+    let localDateTime: String
+    let iso8601UTC: String
+    let unixSeconds: String
+    let unixMilliseconds: String
+
+    static func parse(_ raw: String, timeZone: TimeZone = .current) -> Self? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard (trimmed.count == 10 || trimmed.count == 13),
+              trimmed.allSatisfy(\.isNumber),
+              let number = Int64(trimmed) else { return nil }
+        let seconds: TimeInterval
+        let secInt: Int64
+        let msInt: Int64
+        if trimmed.count == 10 {
+            guard (946_684_800...4_102_444_800).contains(number) else { return nil }
+            seconds = TimeInterval(number)
+            secInt = number
+            msInt = number * 1000
+        } else {
+            guard (946_684_800_000...4_102_444_800_000).contains(number) else { return nil }
+            seconds = TimeInterval(number) / 1000.0
+            secInt = number / 1000
+            msInt = number
+        }
+        let date = Date(timeIntervalSince1970: seconds)
+        let localFormatter = DateFormatter()
+        localFormatter.locale = Locale(identifier: "en_US_POSIX")
+        localFormatter.timeZone = timeZone
+        localFormatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
+
+        let isoFormatter = ISO8601DateFormatter()
+        isoFormatter.timeZone = TimeZone(secondsFromGMT: 0)
+        isoFormatter.formatOptions = [.withInternetDateTime]
+
+        return Self(
+            localDateTime: localFormatter.string(from: date),
+            iso8601UTC: isoFormatter.string(from: date),
+            unixSeconds: String(secInt),
+            unixMilliseconds: String(msInt)
+        )
+    }
+}
+
+private extension Comparable {
+    func clamped(to range: ClosedRange<Self>) -> Self {
+        min(max(self, range.lowerBound), range.upperBound)
     }
 }
 

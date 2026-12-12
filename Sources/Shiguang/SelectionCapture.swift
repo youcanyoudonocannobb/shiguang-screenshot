@@ -357,9 +357,9 @@ final class SelectionView: NSView {
             let size = prompt.size(withAttributes: attributes)
             let badge = CGRect(x: (bounds.width - size.width) / 2 - 15, y: bounds.height - 78,
                                width: size.width + 30, height: 34)
-            NSColor(hex: "172A38").withAlphaComponent(0.88).setFill()
+            NSColor(srgbRed: 0.082, green: 0.094, blue: 0.118, alpha: 0.92).setFill()
             NSBezierPath(roundedRect: badge, xRadius: 17, yRadius: 17).fill()
-            NSColor.white.withAlphaComponent(0.12).setStroke()
+            NSColor.white.withAlphaComponent(0.15).setStroke()
             let promptBorder = NSBezierPath(roundedRect: badge, xRadius: 17, yRadius: 17)
             promptBorder.lineWidth = 0.8
             promptBorder.stroke()
@@ -383,9 +383,9 @@ final class SelectionView: NSView {
                 let badgeY = rect.minY >= textSize.height + 10 ? rect.minY - textSize.height - 8 : rect.maxY + 6
                 let badgeRect = NSRect(x: rect.minX, y: max(4, badgeY),
                                        width: textSize.width + 14, height: textSize.height + 7)
-                NSColor(hex: "172A38").withAlphaComponent(0.88).setFill()
+                NSColor(srgbRed: 0.082, green: 0.094, blue: 0.118, alpha: 0.92).setFill()
                 NSBezierPath(roundedRect: badgeRect, xRadius: 6, yRadius: 6).fill()
-                NSColor.white.withAlphaComponent(0.12).setStroke()
+                NSColor.white.withAlphaComponent(0.15).setStroke()
                 let badgeBorder = NSBezierPath(roundedRect: badgeRect, xRadius: 6, yRadius: 6)
                 badgeBorder.lineWidth = 0.8
                 badgeBorder.stroke()

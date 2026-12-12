@@ -1,6 +1,7 @@
 import SwiftUI
 
 struct ClipboardPanelView: View {
+    @ObservedObject var model: AppModel
     @ObservedObject var history: ClipboardHistory
     let onCopy: (ClipboardEntry) -> Void
     let onClose: () -> Void
@@ -18,7 +19,7 @@ struct ClipboardPanelView: View {
         .background(Palette.background)
         .foregroundStyle(Palette.ink)
         .tint(Palette.accent)
-        .preferredColorScheme(.light)
+        .preferredColorScheme(model.appearanceMode.preferredColorScheme)
         .onAppear {
             searchFocused = true
         }
@@ -57,10 +58,10 @@ struct ClipboardPanelView: View {
             }
             .padding(.horizontal, 11)
             .frame(height: 36)
-            .background(Palette.panel, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            .background(Palette.inputBg, in: RoundedRectangle(cornerRadius: 8.5, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .stroke(searchFocused ? Palette.accent.opacity(0.6) : Palette.line,
-                        lineWidth: searchFocused ? 1.2 : 1))
+                .stroke(searchFocused ? Palette.accent.opacity(0.75) : Palette.line,
+                        lineWidth: searchFocused ? 1.25 : 1))
 
             Menu {
                 Toggle("记录系统剪贴板", isOn: $history.monitorsSystem)
@@ -72,8 +73,8 @@ struct ClipboardPanelView: View {
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(Palette.ink)
                     .frame(width: 36, height: 36)
-                    .background(Palette.panel, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).stroke(Palette.line))
+                    .background(Palette.controlBg, in: RoundedRectangle(cornerRadius: 8.5, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 8.5, style: .continuous).stroke(Palette.line, lineWidth: 1))
             }
             .menuStyle(.borderlessButton)
             .menuIndicator(.hidden)
@@ -135,13 +136,13 @@ struct ClipboardPanelView: View {
                     .font(.system(size: 10, weight: .medium))
                 Text("\(entryCount(for: kind))")
                     .font(.system(size: 9, weight: .medium, design: .rounded))
-                    .foregroundStyle(selected ? .white.opacity(0.6) : Palette.muted)
+                    .foregroundStyle(selected ? .white.opacity(0.75) : Palette.muted)
             }
             .foregroundStyle(selected ? .white : Palette.ink)
             .padding(.horizontal, 9)
             .frame(height: 27)
-            .background(selected ? Palette.ink : Palette.panel, in: Capsule())
-            .overlay(Capsule().stroke(selected ? Palette.ink : Palette.line))
+            .background(selected ? Palette.accent : Palette.controlBg, in: Capsule())
+            .overlay(Capsule().stroke(selected ? Palette.accent : Palette.line, lineWidth: 1))
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
@@ -166,8 +167,8 @@ struct ClipboardPanelView: View {
                 }
             }
             .frame(width: 64, height: 48)
-            .background(Palette.background.opacity(0.7), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).stroke(Palette.line.opacity(0.9)))
+            .background(Palette.inputBg, in: RoundedRectangle(cornerRadius: 6.5, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 6.5, style: .continuous).stroke(Palette.line, lineWidth: 1))
 
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 7) {
@@ -191,7 +192,7 @@ struct ClipboardPanelView: View {
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(selected ? Palette.accent : Palette.muted)
                     .frame(width: 28, height: 28)
-                    .background(Palette.panel, in: Circle())
+                    .background(Palette.controlBg, in: Circle())
                     .overlay(Circle().stroke(selected ? Palette.accent.opacity(0.4) : Palette.line))
             }
             .buttonStyle(.plain)

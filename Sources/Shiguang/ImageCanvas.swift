@@ -87,6 +87,19 @@ extension NativeImageCanvas {
         onDeleteMark = { [weak model] in model?.deleteMark($0) }
         onSelectMark = { [weak model] mark, size in model?.adoptStyle(of: mark, imagePointSize: size) }
         onColorPick = { [weak model] in model?.applyPickedColor($0) }
+        onTextFontStep = { [weak model] in model?.stepTextFontSize($0) }
+        // Both hosts configure the canvas with exactly these model values.
+        latestToolbarStyle = { [weak model] in
+            guard let model else { return nil }
+            model.finishPendingToolbarEdits()
+            return CanvasStyle(color: model.markColor, filled: model.fillShapes,
+                               lineWidthPoints: model.markLineWidthPoints,
+                               numberSizePoints: model.numberSizePoints,
+                               arrowDoubleHeaded: model.arrowDoubleHeaded,
+                               textFontSize: model.textFontSize,
+                               textPresentation: model.textPresentation,
+                               maskStyle: model.maskStyle, maskSizePoints: model.maskSizePoints)
+        }
     }
 }
 
@@ -104,7 +117,7 @@ private struct CanvasStyle: Equatable {
     var maskSizePoints: Double
 }
 
-final class NativeImageCanvas: NSView, NSTextFieldDelegate {
+final class NativeImageCanvas: NSView, NSTextViewDelegate {
     enum SelectionDrag { case began, changed, ended }
     var onSelectionDrag: ((NSEvent, SelectionDrag) -> Void)?
     var onMark: ((Mark) -> Void)?
@@ -117,6 +130,8 @@ final class NativeImageCanvas: NSView, NSTextFieldDelegate {
     var onEscape: (() -> Void)?
     var onColorPick: ((String) -> Void)?
     var onZoom: ((CGFloat) -> Void)?
+    /// Asks for the text size to move one step up (1) or down (-1).
+    var onTextFontStep: ((Int) -> Void)?
     private var image: NSImage?
     private var rendered: NSImage?
     private var marks: [Mark] = []
@@ -136,7 +151,7 @@ final class NativeImageCanvas: NSView, NSTextFieldDelegate {
     private var draft: Mark?
     private var dragStart = CGPoint.zero
     private var offsetStart = CGPoint.zero
-    private var textField: NSTextField?
+    private var textField: CanvasAnnotationTextField?
     private var textAnchor: UnitPoint?
     private var textColor = ""
     private var textFraction = 0.035
@@ -155,6 +170,9 @@ final class NativeImageCanvas: NSView, NSTextFieldDelegate {
     private var fieldPresentation = TextPresentation.plain
     private var hasConfiguredStyle = false
     private var isConfiguring = false
+    /// The toolbar's values right now, after committing a value still being
+    /// typed. Configure passes arrive asynchronously, after a click.
+    private var latestToolbarStyle: (() -> CanvasStyle?)?
     private var nudgeRegisteredUndo = false
     private var pointerTrackingArea: NSTrackingArea?
     /// The pointer target the cursor rect was last rebuilt for.
@@ -284,6 +302,29 @@ final class NativeImageCanvas: NSView, NSTextFieldDelegate {
         }
     }
 
+    /// Commits a size still being typed in the toolbar and applies the
+    /// toolbar's style to the selected mark (or the text being typed) now.
+    /// Clicking the canvas ends the typing, but SwiftUI reports that only
+    /// after the click has been handled: the typed size then reached the
+    /// mark after the click had already deselected it, or selected another.
+    func applyPendingToolbarStyle() {
+        guard hasConfiguredStyle, !isConfiguring, let style = latestToolbarStyle?() else { return }
+        let previous = currentStyle
+        guard style != previous else { return }
+        // The next configure pass brings the same values, so it does not
+        // apply them a second time, to whatever is selected by then.
+        color = style.color
+        filledShapes = style.filled
+        lineWidthPoints = style.lineWidthPoints
+        numberSizePoints = style.numberSizePoints
+        arrowDoubleHeaded = style.arrowDoubleHeaded
+        textFontSize = style.textFontSize
+        textPresentation = style.textPresentation
+        maskStyle = style.maskStyle
+        maskSizePoints = style.maskSizePoints
+        styleDidChange(from: previous, to: style)
+    }
+
     private func styleDidChange(from old: CanvasStyle, to new: CanvasStyle) {
         if let field = textField {
             if old.color.uppercased() != new.color.uppercased() { textColor = new.color }
@@ -401,9 +442,22 @@ final class NativeImageCanvas: NSView, NSTextFieldDelegate {
         case handle(NSCursor.FrameResizePosition)
     }
 
-    func pointerTarget(at point: CGPoint) -> PointerTarget {
-        guard enabled, tool != .picker, let mark = hitMark(at: point) else { return .tool }
+    func pointerTarget(at point: CGPoint,
+                       modifiers: NSEvent.ModifierFlags = []) -> PointerTarget {
+        // The open text box handles its own pointer (caret, ⌘-drag hand).
+        if textField != nil, textField!.frame.insetBy(dx: -6, dy: -6).contains(point) { return .tool }
+        guard grabsExistingMarks(modifiers), let mark = hitMark(at: point) else { return .tool }
         return pointerTarget(on: mark, handle: handleIndex(for: mark, at: point, in: imageRect))
+    }
+
+    /// Whether a press on an existing mark picks it up instead of drawing.
+    /// Freehand tools (pen, highlighter) draw through what is already there:
+    /// pausing between strokes left the next press grabbing the stroke just
+    /// drawn, so the pen could only move marks. ⌘ asks for the mark instead.
+    private func grabsExistingMarks(_ modifiers: NSEvent.ModifierFlags) -> Bool {
+        guard enabled, tool != .picker else { return false }
+        if tool == .pen || tool == .highlighter { return modifiers.contains(.command) }
+        return true
     }
 
     private func pointerTarget(on mark: Mark, handle index: Int?) -> PointerTarget {
@@ -447,65 +501,10 @@ final class NativeImageCanvas: NSView, NSTextFieldDelegate {
     func cursor(for target: PointerTarget) -> NSCursor {
         switch target {
         case .tool: return tool == .pointer ? .openHand : (tool == .text ? .iBeam : .crosshair)
-        case .mark: return Self.moveCursor
+        case .mark: return .openHand
         case .handle(let position): return .frameResize(position: position, directions: .all)
         }
     }
-
-    /// A four-way move pointer for marks that can be edited. macOS has no
-    /// public one, and the open hand already means "move the capture" here.
-    /// Drawn like the system pointers, black with a white outline and a soft
-    /// shadow, so it reads on any screenshot.
-    static let moveCursor: NSCursor = {
-        let side: CGFloat = 28
-        let image = NSImage(size: NSSize(width: side, height: side), flipped: false) { _ in
-            guard let context = NSGraphicsContext.current?.cgContext else { return false }
-            let center = side / 2
-            let reach: CGFloat = 10.5
-            let headLength: CGFloat = 4.2
-            let headHalfWidth: CGFloat = 3.3
-            let shaftWidth: CGFloat = 1.5
-            let outline: CGFloat = 1.25
-            let shafts = NSBezierPath()
-            let heads = NSBezierPath()
-            for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] as [(CGFloat, CGFloat)] {
-                let tip = CGPoint(x: center + dx * reach, y: center + dy * reach)
-                let base = CGPoint(x: center + dx * (reach - headLength),
-                                   y: center + dy * (reach - headLength))
-                shafts.move(to: CGPoint(x: center, y: center))
-                shafts.line(to: base)
-                heads.move(to: tip)
-                heads.line(to: CGPoint(x: base.x - dy * headHalfWidth, y: base.y + dx * headHalfWidth))
-                heads.line(to: CGPoint(x: base.x + dy * headHalfWidth, y: base.y - dx * headHalfWidth))
-                heads.close()
-            }
-            // One shadow for the whole outline, not one per stroke.
-            context.saveGState()
-            let shadow = NSShadow()
-            shadow.shadowColor = NSColor.black.withAlphaComponent(0.35)
-            shadow.shadowBlurRadius = 2
-            shadow.shadowOffset = NSSize(width: 0, height: -1)
-            shadow.set()
-            context.beginTransparencyLayer(auxiliaryInfo: nil)
-            NSColor.white.set()
-            shafts.lineWidth = shaftWidth + outline * 2
-            shafts.lineCapStyle = .round
-            shafts.stroke()
-            heads.lineWidth = outline * 2
-            heads.lineJoinStyle = .round
-            heads.stroke()
-            heads.fill()
-            context.endTransparencyLayer()
-            context.restoreGState()
-            NSColor.black.set()
-            shafts.lineWidth = shaftWidth
-            shafts.lineCapStyle = .butt
-            shafts.stroke()
-            heads.fill()
-            return true
-        }
-        return NSCursor(image: image, hotSpot: NSPoint(x: side / 2, y: side / 2))
-    }()
 
     /// Whether a click here reaches the canvas itself, rather than the
     /// selection's resize band, the toolbar or an open text field.
@@ -519,14 +518,27 @@ final class NativeImageCanvas: NSView, NSTextFieldDelegate {
         guard let window else { return .tool }
         let point = convert(window.mouseLocationOutsideOfEventStream, from: nil)
         guard bounds.contains(point), receivesClicks(at: point) else { return .tool }
-        return pointerTarget(at: point)
+        return pointerTarget(at: point, modifiers: currentModifiers)
+    }
+
+    /// The modifier flags last seen, so the pointer can tell ⌘-grab from
+    /// drawing even before the next mouse move.
+    private var currentModifiers: NSEvent.ModifierFlags = []
+
+    override func flagsChanged(with event: NSEvent) {
+        super.flagsChanged(with: event)
+        currentModifiers = event.modifierFlags
+        guard let window else { return }
+        let point = convert(window.mouseLocationOutsideOfEventStream, from: nil)
+        guard bounds.contains(point) else { return }
+        updatePointer(at: point)
     }
 
     /// Shows the pointer for what a click at this point would do. Points that
     /// another view receives keep that view's pointer.
     private func updatePointer(at point: CGPoint) {
         guard receivesClicks(at: point) else { return }
-        let target = pointerTarget(at: point)
+        let target = pointerTarget(at: point, modifiers: currentModifiers)
         // Set it directly as well: cursor rects only work in the key window,
         // and a toolbar style popover is often key while editing.
         cursor(for: target).set()
@@ -536,8 +548,12 @@ final class NativeImageCanvas: NSView, NSTextFieldDelegate {
     }
 
     /// Keeps the pointer of the mark being dragged; it follows a line's new angle.
-    private func showEditPointer(for mark: Mark) {
+    private func showEditPointer(for mark: Mark, isDraggingBody: Bool = false) {
         guard window != nil else { return }
+        if isDraggingBody, editingPointIndex == nil {
+            NSCursor.closedHand.set()
+            return
+        }
         cursor(for: pointerTarget(on: mark, handle: editingPointIndex)).set()
     }
 
@@ -546,6 +562,7 @@ final class NativeImageCanvas: NSView, NSTextFieldDelegate {
     }
 
     override func mouseMoved(with event: NSEvent) {
+        currentModifiers = event.modifierFlags
         updatePointer(at: convert(event.locationInWindow, from: nil))
     }
 
@@ -629,13 +646,11 @@ final class NativeImageCanvas: NSView, NSTextFieldDelegate {
             path.move(to: first)
             path.line(to: last)
         case .pen:
-            path.move(to: first)
-            for p in mark.points.dropFirst() { path.line(to: point(p)) }
+            addFreehand(mark.points.map(point), to: path)
         case .highlighter:
             color.withAlphaComponent(0.34).setStroke()
             path.lineWidth *= 3.8
-            path.move(to: first)
-            for p in mark.points.dropFirst() { path.line(to: point(p)) }
+            addFreehand(mark.points.map(point), to: path)
             path.stroke()
             return
         case .arrow:
@@ -679,10 +694,7 @@ final class NativeImageCanvas: NSView, NSTextFieldDelegate {
             selectionPath.line(to: last)
             handlePoints = [first, last]
         case .pen, .highlighter:
-            selectionPath.move(to: first)
-            for point in mark.points.dropFirst() {
-                selectionPath.line(to: imagePoint(point, in: rect))
-            }
+            addFreehand(mark.points.map { imagePoint($0, in: rect) }, to: selectionPath)
         case .rectangle, .ellipse, .redact, .mosaic, .spotlight:
             let box = markBounds(mark, in: rect)
             if mark.tool == .ellipse {
@@ -732,16 +744,23 @@ final class NativeImageCanvas: NSView, NSTextFieldDelegate {
         guard let text = mark.text, let first = mark.points.first else { return .zero }
         let origin = imagePoint(first, in: rect)
         let displayScale = rect.height / max(1, imageSize.height)
-        let font = NSFont.systemFont(
-            ofSize: max(8, (mark.fontSize ?? 0.035) * imageSize.height) * displayScale,
-            weight: .semibold
+        let font = AnnotationTextStyle.font(
+            size: max(8, (mark.fontSize ?? 0.035) * imageSize.height) * displayScale
         )
-        let measured = (text as NSString).size(withAttributes: [.font: font])
+        let maxWidth = max(40, rect.maxX - origin.x - 4)
+        let measuredRect = (text as NSString).boundingRect(
+            with: NSSize(width: maxWidth, height: .greatestFiniteMagnitude),
+            options: [.usesLineFragmentOrigin, .usesFontLeading],
+            attributes: [.font: font]
+        )
         let padding = max(3, font.pointSize * 0.2)
-        return CGRect(x: origin.x - padding,
-                      y: origin.y - padding * 0.55,
-                      width: measured.width + padding * 2,
-                      height: measured.height + padding * 1.1)
+        // The plate adds padding; plain and outlined text add the drop
+        // shadow / outline reach, so the whole mark stays easy to grab.
+        let reach = (mark.textPresentation ?? .plain) == .highlighted ? 0 : padding * 0.6
+        return CGRect(x: origin.x - padding - reach,
+                      y: origin.y - padding * 0.55 - reach,
+                      width: ceil(measuredRect.width) + (padding + reach) * 2,
+                      height: ceil(measuredRect.height) + padding * 1.1 + reach * 2)
     }
 
     private func numberRadius(for mark: Mark, in rect: CGRect) -> CGFloat {
@@ -821,9 +840,18 @@ final class NativeImageCanvas: NSView, NSTextFieldDelegate {
     }
 
     override func mouseDown(with event: NSEvent) {
-        finishText(commit: true)
-        window?.makeFirstResponder(self)
         let point = convert(event.locationInWindow, from: nil)
+        // A press anywhere outside the open text box commits it, and that
+        // press does nothing else (as in Kitty Tools): with the text tool
+        // still selected it must not open a second box right away.
+        applyPendingToolbarStyle()
+        if textField != nil {
+            finishText(commit: true)
+            window?.makeFirstResponder(self)
+            needsDisplay = true
+            return
+        }
+        window?.makeFirstResponder(self)
         dragStart = point
         offsetStart = viewport.offset
         isPanning = false
@@ -840,7 +868,7 @@ final class NativeImageCanvas: NSView, NSTextFieldDelegate {
             return
         }
 
-        if enabled, let hit = hitMark(at: point) {
+        if grabsExistingMarks(event.modifierFlags), let hit = hitMark(at: point) {
             // Existing annotations take precedence over creating another mark.
             // This lets users drag immediately after drawing, even while the
             // drawing tool is still selected.
@@ -851,7 +879,7 @@ final class NativeImageCanvas: NSView, NSTextFieldDelegate {
             selectedMarkID = hit.id
             editingMark = hit
             editingPointIndex = handleIndex(for: hit, at: point, in: imageRect)
-            showEditPointer(for: hit)
+            showEditPointer(for: hit, isDraggingBody: true)
             onSelectMark?(hit, imagePointSize)
             needsDisplay = true
             return
@@ -923,7 +951,7 @@ final class NativeImageCanvas: NSView, NSTextFieldDelegate {
             }
             replaceLocally(updated)
             onUpdateMark?(updated)
-            showEditPointer(for: updated)
+            showEditPointer(for: updated, isDraggingBody: true)
             return
         }
         if isMovingSelection { onSelectionDrag?(event, .changed); return }
@@ -933,7 +961,15 @@ final class NativeImageCanvas: NSView, NSTextFieldDelegate {
                                       y: offsetStart.y + point.y - dragStart.y)
             viewport.constrain(image: imageSize, viewport: bounds.size)
         } else if enabled, var mark = draft, let start = mark.points.first {
-            if tool == .pen || tool == .highlighter { mark.points.append(normalized(point)) }
+            if tool == .pen || tool == .highlighter {
+                // Freehand: one point per pointer move is enough, and points
+                // closer than this to the last one only cost work (a stroke
+                // is smoothed, so it does not need every pixel).
+                let last = imagePoint(mark.points.last ?? start, in: imageRect)
+                if hypot(point.x - last.x, point.y - last.y) >= 1.5 {
+                    mark.points.append(normalized(point))
+                }
+            }
             else { mark.points = [start, normalized(point)] }
             draft = mark
         }
@@ -990,7 +1026,38 @@ final class NativeImageCanvas: NSView, NSTextFieldDelegate {
     }
 
     override func scrollWheel(with event: NSEvent) {
+        let overText = textField != nil
+            || (selectedMarkID.flatMap { id in marks.first { $0.id == id } }?.tool == .text
+                && hitMark(at: convert(event.locationInWindow, from: nil))?.tool == .text)
+        // Scrolling over the text being typed (or the selected text) changes
+        // its size a step, as in Kitty Tools; elsewhere the wheel keeps the
+        // canvas zoom.
+        if overText, enabled, event.modifierFlags.intersection([.command, .option, .control]).isEmpty {
+            // Natural scrolling flips the wheel's sign; "up" on the trackpad
+            // always means "bigger".
+            let delta = event.scrollingDeltaY * (event.isDirectionInvertedFromDevice ? -1 : 1)
+            if delta != 0 { onTextFontStep?(delta > 0 ? 1 : -1) }
+            return
+        }
         if textField != nil { finishText(commit: true) }
+    }
+
+    /// ⌘+ / ⌘− (and ⌘=) step the text size while a text mark is open or
+    /// selected, so the size can be changed without leaving the keyboard.
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        let flags = event.modifierFlags.intersection([.command, .option, .control])
+        let editingText = textField != nil || marks.first(where: { $0.id == selectedMarkID })?.tool == .text
+        guard flags == .command, editingText, enabled
+        else { return super.performKeyEquivalent(with: event) }
+        let characters = event.charactersIgnoringModifiers ?? ""
+        let step: Int
+        switch characters {
+        case "+", "=", "¬": step = 1   // ¬ is ⇧⌘= on some layouts; "=" is plain ⌘=
+        case "-", "_": step = -1
+        default: return super.performKeyEquivalent(with: event)
+        }
+        onTextFontStep?(step)
+        return true
     }
 
     override func magnify(with event: NSEvent) {
@@ -1054,9 +1121,16 @@ final class NativeImageCanvas: NSView, NSTextFieldDelegate {
         onFinishMarkEdit?()
     }
 
+    /// Esc first commits the text being typed (as in Kitty Tools); only the
+    /// next Esc leaves the capture. It discards an unfinished draft shape.
     override func cancelOperation(_ sender: Any?) {
-        if textField != nil { finishText(commit: false) }
-        else { draft = nil; onEscape?() }
+        if textField != nil {
+            finishText(commit: true)
+            window?.makeFirstResponder(self)
+        } else {
+            draft = nil
+            onEscape?()
+        }
     }
 
     // MARK: Keys typed while a toolbar popover is key
@@ -1125,7 +1199,7 @@ final class NativeImageCanvas: NSView, NSTextFieldDelegate {
         case .openText:
             // Give the keyboard back first so input methods keep composing
             // in the text mark, then deliver this key to it.
-            guard let editor = canvas.textField?.currentEditor() else { return false }
+            guard let editor = canvas.textField else { return false }
             parent.makeKey()
             editor.keyDown(with: event)
             return true
@@ -1139,7 +1213,15 @@ final class NativeImageCanvas: NSView, NSTextFieldDelegate {
         // stored against the height as well.
         textFraction = AnnotationSizeMetrics.textFraction(points: textFontSize, imageSize: imagePointSize)
         fieldPresentation = textPresentation
-        openTextField(anchor: normalized(point), text: "")
+        let rect = imageRect
+        let displayScale = rect.height / max(1, imageSize.height)
+        let fontSize = max(8, CGFloat(textFraction) * imageSize.height) * displayScale
+        let font = NSFont.systemFont(ofSize: max(4, fontSize), weight: .semibold)
+        let lineHeight = ceil(font.ascender - font.descender + font.leading)
+        let originX = min(max(rect.minX + 2, point.x), max(rect.minX + 2, rect.maxX - 96))
+        let originY = min(max(rect.minY + 2, point.y - lineHeight * 0.5),
+                          max(rect.minY + 2, rect.maxY - lineHeight - 2))
+        openTextField(anchor: normalized(CGPoint(x: originX, y: originY)), text: "")
     }
 
     /// Double-clicking a text mark reopens it in place, keeping its identity.
@@ -1160,56 +1242,96 @@ final class NativeImageCanvas: NSView, NSTextFieldDelegate {
     private func openTextField(anchor: UnitPoint, text: String) {
         textAnchor = anchor
         let origin = imagePoint(anchor, in: imageRect)
-        // The field's cell insets its text by 2 pt; offset it so the typed
-        // text lines up with where the mark is drawn.
-        let field = NSTextField(frame: CGRect(x: origin.x - 2, y: origin.y, width: 60, height: 30))
-        field.isBezeled = false
-        field.isBordered = false
-        field.cell?.wraps = false
-        field.cell?.isScrollable = true
-        field.placeholderString = L("输入文字")
-        field.focusRingType = .exterior
-        field.stringValue = text
+        // The mark's anchor is the top-left of its text; the editor keeps its
+        // own padding around that point, so nothing shifts when it commits.
+        let inset = AnnotationTextStyle.editingInset(for: fieldPresentation)
+        let field = CanvasAnnotationTextField()
+        field.frame = CGRect(x: origin.x - inset.width, y: origin.y - inset.height, width: 88, height: 30)
+        field.string = text
+        field.placeholder = L("输入文字")
+        // Without this the editor never talks back: the box would not grow
+        // while typing, and Esc / ⌘Return would not commit.
         field.delegate = self
         textField = field
-        styleTextField(field)
+        field.onCommandDrag = { [weak self] _, delta in
+            guard let self else { return }
+            self.moveActiveTextBy(dx: delta.x, dy: delta.y)
+        }
         addSubview(field)
+        resizeTextField(field)
+        styleTextField(field)
         window?.makeFirstResponder(field)
-        field.currentEditor()?.selectedRange = NSRange(location: (text as NSString).length, length: 0)
+        field.setSelectedRange(NSRange(location: (text as NSString).length, length: 0))
+        if window != nil { NSCursor.iBeam.set() }
+        needsDisplay = true
     }
 
-    private func styleTextField(_ field: NSTextField) {
-        // Match ImageRenderer: the font is a fraction of the image height,
-        // drawn at the current display scale.
+    /// Moves the open text note by a delta while keeping it inside the image.
+    func moveActiveTextBy(dx: CGFloat, dy: CGFloat) {
+        guard let field = textField else { return }
+        let rect = imageRect
+        let proposedX = field.frame.origin.x + dx
+        let proposedY = field.frame.origin.y + dy
+        let clampedX = min(max(rect.minX, proposedX), max(rect.minX, rect.maxX - 44))
+        let clampedY = min(max(rect.minY, proposedY), max(rect.minY, rect.maxY - min(field.frame.height, rect.height)))
+        field.setFrameOrigin(CGPoint(x: clampedX, y: clampedY))
+        let inset = AnnotationTextStyle.editingInset(for: fieldPresentation)
+        textAnchor = normalized(CGPoint(x: clampedX + inset.width, y: clampedY + inset.height))
+        needsDisplay = true
+        NSCursor.closedHand.set()
+    }
+
+    private func styleTextField(_ field: CanvasAnnotationTextField) {
+        // Same font, color and decoration as ImageRenderer.drawText, so the
+        // text being typed already looks like the committed mark.
         let displayScale = imageRect.height / max(1, imageSize.height)
         let fontSize = max(8, CGFloat(textFraction) * imageSize.height) * displayScale
-        field.font = .systemFont(ofSize: max(4, fontSize), weight: .semibold)
-        field.textColor = NSColor(hex: textColor)
-        field.drawsBackground = fieldPresentation == .highlighted
-        field.backgroundColor = fieldPresentation == .highlighted
-            ? NSColor(hex: textColor).withAlphaComponent(0.18) : .clear
+        field.applyStyle(font: AnnotationTextStyle.font(size: fontSize), color: NSColor(hex: textColor),
+                         presentation: fieldPresentation)
         resizeTextField(field)
+        needsDisplay = true
     }
 
-    private func resizeTextField(_ field: NSTextField) {
+    private func resizeTextField(_ field: CanvasAnnotationTextField) {
         guard let font = field.font else { return }
         // Grow with the text, starting at the placeholder's width, instead of
         // a fixed 360 pt box that dwarfed short labels.
         let attributes: [NSAttributedString.Key: Any] = [.font: font]
-        let placeholder = ((field.placeholderString ?? "") as NSString).size(withAttributes: attributes)
-        let typed = (field.stringValue as NSString).size(withAttributes: attributes)
-        let available = max(40, bounds.maxX - field.frame.minX)
-        let width = min(available, ceil(max(placeholder.width, typed.width)) + 24)
-        let height = max(24, ceil(font.ascender - font.descender + font.leading) + 6)
-        field.setFrameSize(CGSize(width: width, height: height))
+        let placeholder = (field.placeholder as NSString).size(withAttributes: attributes)
+        let inset = AnnotationTextStyle.editingInset(for: fieldPresentation)
+        let rightLimit = max(field.frame.minX + 48, min(bounds.maxX, imageRect.maxX + inset.width))
+        let available = max(48, rightLimit - field.frame.minX)
+        let contentMaxWidth = max(32, available - inset.width * 2)
+        let rawText = field.string
+        let probeText = rawText.isEmpty ? field.placeholder : (rawText + (rawText.hasSuffix("\n") ? " " : ""))
+        let singleLine = (probeText as NSString).size(withAttributes: attributes)
+        let wrapped = (probeText as NSString).boundingRect(
+            with: NSSize(width: contentMaxWidth, height: .greatestFiniteMagnitude),
+            options: [.usesLineFragmentOrigin, .usesFontLeading],
+            attributes: attributes
+        )
+        let naturalWidth = ceil(max(placeholder.width, min(singleLine.width, contentMaxWidth)))
+        let width = min(available, max(72, naturalWidth) + inset.width * 2)
+        let lineHeight = ceil(font.ascender - font.descender + font.leading)
+        // A trailing newline opens an empty line for the caret, like the
+        // committed mark reserves one.
+        let height = max(lineHeight, ceil(wrapped.height))
+        field.textContainerInset = inset
+        field.textContainer?.size = CGSize(width: width - inset.width * 2,
+                                           height: CGFloat.greatestFiniteMagnitude)
+        field.setFrameSize(CGSize(width: width, height: height + inset.height * 2))
+        needsDisplay = true
     }
 
     private func finishText(commit: Bool) {
         guard let field = textField else { return }
         textField = nil
-        let value = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        field.delegate = nil
+        let value = field.string.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Hand the keyboard back before removing the view, so the single-key
+        // shortcuts keep working right after the text is committed.
+        if window?.firstResponder === field { window?.makeFirstResponder(self) }
         field.removeFromSuperview()
+        needsDisplay = true
         let anchor = textAnchor
         textAnchor = nil
         if let original = editingTextMark {
@@ -1230,6 +1352,7 @@ final class NativeImageCanvas: NSView, NSTextFieldDelegate {
                 if fieldPresentation != (original.textPresentation ?? .plain) {
                     updated.textPresentation = fieldPresentation
                 }
+                if let anchor, [original.points.first ?? anchor] != [anchor] { updated.points = [anchor] }
                 replaceLocally(updated)
                 if updated != original { publishEdit(updated) }
             } else {
@@ -1249,23 +1372,286 @@ final class NativeImageCanvas: NSView, NSTextFieldDelegate {
 
     func commitPendingText() { finishText(commit: true) }
 
-    func controlTextDidEndEditing(_ notification: Notification) { finishText(commit: true) }
+    // MARK: Text editor delegate (the open text mark)
 
-    func controlTextDidChange(_ notification: Notification) {
+    /// Typing keeps the box fitted to the text; the committed mark reserves
+    /// a line after a trailing newline, so the editor does too.
+    func textDidChange(_ notification: Notification) {
         if let textField { resizeTextField(textField) }
     }
 
-    func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
-        if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
-            finishText(commit: false)
-            window?.makeFirstResponder(self)
-            return true
-        }
-        if commandSelector == #selector(NSResponder.insertNewline(_:)) {
+    /// Input methods move the selection while composing, without a text
+    /// change: follow it so the box grows at the same time.
+    func textViewDidChangeSelection(_ notification: Notification) {
+        if let textField { resizeTextField(textField) }
+    }
+
+    /// Esc commits the text (as in Kitty Tools) instead of throwing it away;
+    /// the canvas handles the next Esc, which then leaves the capture.
+    func textView(_ textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+        switch commandSelector {
+        case #selector(NSResponder.cancelOperation(_:)):
             finishText(commit: true)
             window?.makeFirstResponder(self)
             return true
+        case #selector(NSResponder.insertNewline(_:)), #selector(NSResponder.insertNewlineIgnoringFieldEditor(_:)):
+            // Return inserts a line; only an unmodified Return would commit.
+            let flags = NSApp.currentEvent?.modifierFlags.intersection([.command, .option]) ?? []
+            if !flags.isEmpty {
+                finishText(commit: true)
+                window?.makeFirstResponder(self)
+                return true
+            }
+            textView.insertNewlineIgnoringFieldEditor(nil)
+            return true
+        default:
+            return false
         }
-        return false
+    }
+}
+
+/// The open text annotation. A borderless, backgroundless text view that
+/// draws exactly what the committed mark will look like (soft drop shadow,
+/// white/black outline or a colored plate), so there is no restyling jump
+/// when the text is committed. ⌘-drag moves it from anywhere inside; a plain
+/// click keeps editing the text; Esc or a click outside commits it.
+private final class CanvasAnnotationTextField: NSTextView {
+    var placeholder = ""
+    var onCommandDrag: ((NSEvent, CGPoint) -> Void)?
+    private var commandDragStart: CGPoint?
+    private var plateColor: NSColor?
+
+    init() {
+        let storage = NSTextStorage()
+        let container = NSTextContainer(size: CGSize(width: CGFloat.greatestFiniteMagnitude,
+                                                     height: CGFloat.greatestFiniteMagnitude))
+        container.widthTracksTextView = false
+        container.heightTracksTextView = false
+        container.lineFragmentPadding = 0
+        let layout = NSLayoutManager()
+        storage.addLayoutManager(layout)
+        layout.addTextContainer(container)
+        super.init(frame: .zero, textContainer: container)
+        drawsBackground = false
+        isRichText = false
+        importsGraphics = false
+        allowsUndo = true
+        isHorizontallyResizable = false
+        isVerticallyResizable = false
+        textContainerInset = .zero
+        isAutomaticQuoteSubstitutionEnabled = false
+        isAutomaticDashSubstitutionEnabled = false
+        isAutomaticTextReplacementEnabled = false
+        isAutomaticSpellingCorrectionEnabled = false
+        isContinuousSpellCheckingEnabled = false
+        isGrammarCheckingEnabled = false
+        isIncrementalSearchingEnabled = false
+        wantsLayer = true
+        layer?.masksToBounds = false
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    /// Applies the mark's typography and decoration. The typing attributes
+    /// carry them, so newly typed characters pick the same look up at once.
+    func applyStyle(font: NSFont, color: NSColor, presentation: TextPresentation) {
+        typingAttributes = AnnotationTextStyle.attributes(
+            font: font, color: color, presentation: presentation
+        )
+        insertionPointColor = AnnotationTextStyle.caretColor(for: color, presentation: presentation)
+        selectedTextAttributes = [.backgroundColor: SelectionChrome.accent.withAlphaComponent(0.32)]
+        let length = textStorage?.length ?? 0
+        if length > 0 {
+            textStorage?.setAttributes(typingAttributes, range: NSRange(location: 0, length: length))
+        }
+        plateColor = presentation == .highlighted ? color : nil
+        needsDisplay = true
+    }
+
+    /// The plate is drawn (not a sublayer, which would sit on top of the
+    /// text in a layer-backed view) and hugs the text exactly like the
+    /// committed background does.
+    override func drawBackground(in rect: NSRect) {
+        super.drawBackground(in: rect)
+        guard let plateColor, let font, let glyph = layoutManager, let container = textContainer else { return }
+        let used = glyph.usedRect(for: container)
+        let padding = max(3, font.pointSize * 0.2)
+        let radius = AnnotationTextStyle.plateCornerRadius(for: font.pointSize)
+        // flipped view: y grows downward, same as the used rect
+        let box = CGRect(x: textContainerOrigin.x + used.minX - padding,
+                         y: textContainerOrigin.y + used.minY - padding * 0.55,
+                         width: used.width + padding * 2,
+                         height: used.height + padding * 1.1)
+        let path = NSBezierPath(roundedRect: box, xRadius: radius, yRadius: radius)
+        plateColor.withAlphaComponent(0.2).setFill()
+        path.fill()
+        plateColor.withAlphaComponent(0.34).setStroke()
+        path.lineWidth = max(0.7, font.pointSize * 0.035)
+        path.stroke()
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        if string.isEmpty, !placeholder.isEmpty {
+            let attributes = AnnotationTextStyle.attributes(
+                font: font ?? NSFont.systemFont(ofSize: 12), color: NSColor.placeholderTextColor,
+                presentation: .plain
+            )
+            (placeholder as NSString).draw(at: textContainerOrigin, withAttributes: attributes)
+        }
+        super.draw(dirtyRect)
+    }
+
+    /// Command-drag moves the whole note from anywhere inside it; a plain
+    /// click keeps editing the text.
+    override func mouseDown(with event: NSEvent) {
+        if event.modifierFlags.contains(.command), onCommandDrag != nil {
+            commandDragStart = convert(event.locationInWindow, from: nil)
+            NSCursor.closedHand.set()
+            return
+        }
+        super.mouseDown(with: event)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard let start = commandDragStart, let onCommandDrag else {
+            super.mouseDragged(with: event)
+            return
+        }
+        let current = convert(event.locationInWindow, from: nil)
+        onCommandDrag(event, CGPoint(x: current.x - start.x, y: current.y - start.y))
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        if commandDragStart != nil {
+            commandDragStart = nil
+            window?.makeFirstResponder(self)
+            return
+        }
+        super.mouseUp(with: event)
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        if event.modifierFlags.contains(.command) {
+            NSCursor.openHand.set()
+        } else {
+            super.mouseMoved(with: event)
+        }
+    }
+
+    override func cursorUpdate(with event: NSEvent) {
+        if event.modifierFlags.contains(.command) {
+            NSCursor.openHand.set()
+        } else {
+            super.cursorUpdate(with: event)
+        }
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? { nil }
+
+    override func flagsChanged(with event: NSEvent) {
+        super.flagsChanged(with: event)
+        // Show the hand as soon as ⌘ goes down, not only on the next move.
+        if event.modifierFlags.contains(.command) {
+            NSCursor.openHand.set()
+        } else {
+            resetCursorRects()
+            window?.invalidateCursorRects(for: self)
+        }
+    }
+
+    override var acceptsFirstResponder: Bool { true }
+}
+
+extension NativeImageCanvas {
+    /// Whether a text view is one of the canvas's annotation editors (the
+    /// app's Esc monitor must leave the key to it, as it commits the text).
+    static func isTextAnnotationEditor(_ view: NSTextView) -> Bool {
+        view is CanvasAnnotationTextField
+    }
+}
+
+/// A freehand stroke: consecutive midpoints joined by curves through the
+/// sampled points, so a hand-drawn line has no corners. The caller sets the
+/// stroke color and width, then strokes the path.
+private func addFreehand(_ points: [CGPoint], to path: NSBezierPath) {
+    guard let first = points.first, let last = points.last else { return }
+    path.move(to: first)
+    var start = first
+    for (point, next) in zip(points.dropFirst(), points.dropFirst(2)) {
+        let end = CGPoint(x: (point.x + next.x) / 2, y: (point.y + next.y) / 2)
+        // NSBezierPath only has cubic curves: the cubic that draws the same
+        // arc as a quadratic through `point`.
+        path.curve(to: end,
+                   controlPoint1: CGPoint(x: start.x + (point.x - start.x) * 2 / 3,
+                                          y: start.y + (point.y - start.y) * 2 / 3),
+                   controlPoint2: CGPoint(x: end.x + (point.x - end.x) * 2 / 3,
+                                          y: end.y + (point.y - end.y) * 2 / 3))
+        start = end
+    }
+    // A single point is a zero-length line, which the round cap draws as a dot.
+    path.line(to: last)
+}
+
+/// Typography shared by the text editor and the renderer, so the committed
+/// mark is pixel-for-pixel the text the user was looking at.
+enum AnnotationTextStyle {
+    static func font(size: CGFloat) -> NSFont {
+        let base = NSFont.systemFont(ofSize: max(4, size), weight: .semibold)
+        return base.fontDescriptor.withDesign(.rounded).flatMap { NSFont(descriptor: $0, size: max(4, size)) } ?? base
+    }
+
+    static func attributes(font: NSFont, color: NSColor,
+                           presentation: TextPresentation) -> [NSAttributedString.Key: Any] {
+        var attributes: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color]
+        switch presentation {
+        case .plain:
+            let shadow = NSShadow()
+            shadow.shadowColor = NSColor.black.withAlphaComponent(0.28)
+            shadow.shadowBlurRadius = 3
+            shadow.shadowOffset = .zero
+            attributes[.shadow] = shadow
+        case .outlined:
+            attributes[.strokeColor] = outlineColor(for: color)
+            attributes[.strokeWidth] = -3.2
+        case .highlighted:
+            attributes[.foregroundColor] = inkColor(for: color)
+        }
+        return attributes
+    }
+
+    private static func luminance(_ color: NSColor) -> CGFloat {
+        let rgb = color.usingColorSpace(.sRGB) ?? color
+        let red: CGFloat = rgb.redComponent
+        let green: CGFloat = rgb.greenComponent
+        let blue: CGFloat = rgb.blueComponent
+        return 0.2126 * red + 0.7152 * green + 0.0722 * blue
+    }
+
+    /// A dark outline for light text, white for dark text.
+    static func outlineColor(for color: NSColor) -> NSColor {
+        luminance(color) > 0.72 ? NSColor.black : NSColor.white
+    }
+
+    /// The text color on a colored plate: dark on yellow/white, white else.
+    static func inkColor(for color: NSColor) -> NSColor {
+        luminance(color) > 0.6 ? NSColor.black : NSColor.white
+    }
+
+    static func caretColor(for color: NSColor, presentation: TextPresentation) -> NSColor {
+        presentation == .highlighted ? inkColor(for: color) : color
+    }
+
+    static func plateCornerRadius(for fontSize: CGFloat) -> CGFloat {
+        max(3, fontSize * 0.28)
+    }
+
+    /// Padding around the text while editing: room for the drop shadow and
+    /// outline so they are not clipped, and the plate's own padding.
+    static func editingInset(for presentation: TextPresentation) -> CGSize {
+        switch presentation {
+        case .plain: return CGSize(width: 6, height: 4)
+        case .outlined: return CGSize(width: 4, height: 4)
+        case .highlighted: return CGSize(width: 6, height: 3)
+        }
     }
 }

@@ -86,6 +86,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private weak var quickToolReturnWindow: NSWindow?
     private var toolboxWindow: NSPanel?
     private var selectionTranslationPanel: SelectionTranslationPanel?
+    private var qrCodePanel: QRCodeResultPanel?
     private var selectionReadTask: Task<Void, Never>?
     private var selectionTranslationReturnApplication: NSRunningApplication?
 
@@ -107,26 +108,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         let support = model.store?.directory ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Shiguang", isDirectory: true)
         clipboard = ClipboardHistory(directory: support.appendingPathComponent("Clipboard", isDirectory: true))
+        NSApp.appearance = model.appearanceMode.nsAppearance
         makeMenu()
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 880, height: 620),
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 920, height: 640),
                               styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                               backing: .buffered, defer: false)
         window.title = "NookBox"
-        window.toolbarStyle = .unified
+        window.toolbar = nil
         window.tabbingMode = .disallowed
         window.titlebarAppearsTransparent = true
         window.titleVisibility = .hidden
         window.titlebarSeparatorStyle = .none
         window.isMovableByWindowBackground = true
-        window.backgroundColor = NSColor(hex: "F4F7FA")
-        window.contentMinSize = NSSize(width: 820, height: 560)
+        window.appearance = model.appearanceMode.nsAppearance
+        window.backgroundColor = Palette.nsWindowBackground
+        window.contentMinSize = NSSize(width: 840, height: 560)
         window.isReleasedWhenClosed = false
         window.delegate = self
         window.contentViewController = settingsContentController(
             rootView: SettingsView(model: model, clipboard: clipboard, finderActions: finderActions)
         )
         window.center()
-        window.setFrameAutosaveName("ShiguangSettingsV3")
+        window.setFrameAutosaveName("ShiguangSettingsV4")
         self.window = window
         model.showWindow = { [weak self] in self?.showWorkspace() }
         model.showEditor = { [weak self] in self?.showEditorWindow() }
@@ -136,16 +139,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         model.showToolbox = { [weak self] in self?.showToolboxWindow() }
         model.beginSelection = { [weak self] translate in self?.beginSelection(translate: translate) }
         model.showCaptureOverlay = { [weak self] image, rect in self?.showCaptureOverlay(image: image, rect: rect) }
-        model.closeCaptureOverlay = { [weak self] in self?.overlayWindow?.orderOut(nil) }
+        model.closeCaptureOverlay = { [weak self] in
+            self?.closeQRCodeResult()
+            self?.overlayWindow?.orderOut(nil)
+        }
         model.pinImage = { [weak self] image, rect in self?.pin(image, at: rect) }
         model.restartApp = { [weak self] in self?.restart() }
         model.beginRecording = { [weak self] format, region in self?.beginRecording(format, region: region) }
         model.saveRecording = { [weak self] in self?.copyLastRecording() }
         model.beginScrollCapture = { [weak self] mode, region in self?.beginScrollCapture(mode, region: region) }
         model.showClipboard = { [weak self] in self?.showClipboardWindow() }
+        model.showQuickActions = { [weak self] in self?.showQuickActionsWindow() }
+        model.showQRCodes = { [weak self] payloads in self?.showQRCodeResult(payloads) }
+        model.openPreferences = { [weak self] in self?.preferences() }
         model.translateSelection = { [weak self] in self?.translateSelection() }
         model.statusItemPreferencesChanged = { [weak self] in self?.applyStatusItemPreferences() }
         model.languageChanged = { [weak self] in self?.refreshLocalization() }
+        model.appearanceChanged = { [weak self] in self?.applyAppearance() }
         model.loadStoredAIAPIKey()
         model.publishImage = { [unowned self] image in try self.clipboard.copyImage(image) }
         model.publishText = { [unowned self] text in try self.clipboard.copyText(text) }
@@ -215,7 +225,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             }
             if let active = event.window, active === self.editorWindow || active === self.overlayWindow {
                 if active.attachedSheet != nil { return event }
-                if let text = active.firstResponder as? NSTextView, text.isFieldEditor { return event }
+                // A text annotation being typed is its own NSTextView (not a
+                // field editor): it commits on Esc and must keep the key.
+                if let text = active.firstResponder as? NSTextView,
+                   text.isFieldEditor || NativeImageCanvas.isTextAnnotationEditor(text) { return event }
                 self.model.closeEditor()
                 return nil
             }
@@ -397,15 +410,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private func settingsContentController<Content: View>(rootView: Content) -> NSViewController {
         let hosting = NSHostingController(rootView: rootView)
         hosting.sizingOptions = []
-        hosting.sceneBridgingOptions = [.title, .toolbars]
+        hosting.sceneBridgingOptions = []
 
         let container = NSViewController()
-        container.view = NSView(frame: NSRect(x: 0, y: 0, width: 820, height: 620))
+        container.view = NSView(frame: NSRect(x: 0, y: 0, width: 920, height: 640))
         container.addChild(hosting)
         hosting.view.frame = container.view.bounds
         hosting.view.autoresizingMask = [.width, .height]
         container.view.addSubview(hosting.view)
         return container
+    }
+
+    private func applyAppearance() {
+        let appearance = model.appearanceMode.nsAppearance
+        NSApp.appearance = appearance
+        for candidate in [window, editorWindow, toolboxWindow, clipboardWindow, quickActionsWindow] {
+            candidate?.appearance = appearance
+            candidate?.backgroundColor = Palette.nsWindowBackground
+        }
+        quickToolWindow?.appearance = appearance
+        selectionTranslationPanel?.appearance = appearance
+        overlayWindow?.appearance = appearance
     }
 
     @objc func capture() { model.capture() }
@@ -492,6 +517,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         panel.level = .floating
         panel.hidesOnDeactivate = false
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        panel.appearance = model.appearanceMode.nsAppearance
         panel.contentView = NSHostingView(rootView: SelectionTranslationView(
             model: model,
             text: selection.text,
@@ -536,6 +562,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         selectionTranslationReturnApplication = nil
     }
 
+    /// The QR codes found in a screenshot. A link opens in the default
+    /// browser when clicked; the window itself never opens anything.
+    private func showQRCodeResult(_ payloads: [String]) {
+        closeQRCodeResult()
+        guard !payloads.isEmpty else { return }
+        let panel = QRCodeResultPanel(
+            contentRect: NSRect(x: 0, y: 0, width: QRCodeResultLayout.width, height: 200),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = true
+        panel.isReleasedWhenClosed = false
+        panel.level = .floating
+        panel.hidesOnDeactivate = false
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        panel.appearance = model.appearanceMode.nsAppearance
+        panel.contentView = NSHostingView(rootView: QRCodeResultView(
+            model: model,
+            payloads: payloads,
+            onClose: { [weak self] in self?.closeQRCodeResult() }
+        ).environment(\.locale, model.appLanguage.locale))
+        panel.onEscape = { [weak self] in self?.closeQRCodeResult() }
+
+        let size = panel.contentView?.fittingSize ?? NSSize(width: QRCodeResultLayout.width, height: 200)
+        let mouse = NSEvent.mouseLocation
+        let screen = NSScreen.screens.first { $0.frame.contains(mouse) } ?? NSScreen.main
+        let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let origin = NSPoint(
+            x: min(max(mouse.x - size.width / 2, visible.minX + 8), visible.maxX - size.width - 8),
+            y: min(max(mouse.y - size.height - 12, visible.minY + 8), visible.maxY - size.height - 8)
+        )
+        panel.setFrame(NSRect(origin: origin, size: size), display: false)
+        panel.makeKeyAndOrderFront(nil)
+        panel.orderFrontRegardless()
+        qrCodePanel = panel
+    }
+
+    private func closeQRCodeResult() {
+        qrCodePanel?.orderOut(nil)
+        qrCodePanel?.contentView = nil
+        qrCodePanel = nil
+    }
+
     @objc private func showQuickToolWindow() {
         if quickToolWindow?.isKeyWindow == true {
             closeQuickToolWindow()
@@ -549,21 +621,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         window?.orderOut(nil)
         NSApp.activate(ignoringOtherApps: true)
 
-        let panel: NSPanel
-        if let existing = quickToolWindow {
+        let panel: QuickToolPanel
+        if let existing = quickToolWindow as? QuickToolPanel {
             panel = existing
         } else {
-            let created = NSPanel(
+            let created = QuickToolPanel(
                 contentRect: NSRect(x: 0, y: 0,
                                     width: QuickToolView.panelWidth,
                                     height: QuickToolView.collapsedHeight),
-                styleMask: [.titled, .fullSizeContentView, .utilityWindow],
+                styleMask: [.borderless],
                 backing: .buffered,
                 defer: false
             )
             created.title = "NookBox · \(L("启动台"))"
-            created.titleVisibility = .hidden
-            created.titlebarAppearsTransparent = true
             created.isReleasedWhenClosed = false
             created.isMovableByWindowBackground = true
             created.level = .floating
@@ -572,7 +642,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             created.isOpaque = false
             created.backgroundColor = .clear
             created.hasShadow = false
+            created.appearance = model.appearanceMode.nsAppearance
             created.delegate = self
+            created.onEscape = { [weak self] in
+                self?.closeQuickToolWindow(restoringFocus: true)
+            }
+            created.onUserDragged = { [weak self] movedFrame in
+                self?.quickToolTopEdge = movedFrame.maxY
+                LauncherWindowGeometry.saveAnchor(for: movedFrame)
+            }
             quickToolWindow = created
             panel = created
         }
@@ -585,18 +663,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         )
         panel.contentView = NSHostingView(rootView: QuickToolView(
             model: model,
-            onCopy: { [weak self] text in
-                guard let self else { return "应用已退出，无法复制。" }
-                do {
-                    try self.clipboard.copyText(
-                        text,
-                        successMessage: "已复制：\(String(text.prefix(60)))"
-                    )
-                    return nil
-                } catch {
-                    return error.localizedDescription
-                }
-            },
+            onInsert: { [weak self] text in self?.insertLauncherText(text) ?? "应用已退出，无法复制。" },
             onClose: { [weak self] restoreFocus in self?.closeQuickToolWindow(restoringFocus: restoreFocus) },
             onHeightChange: { [weak self] height in
                 Task { @MainActor in
@@ -618,21 +685,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         } else {
             let created = ToolboxPanel(
                 contentRect: NSRect(x: 0, y: 0, width: 900, height: 620),
-                styleMask: [.titled, .closable, .miniaturizable, .resizable, .utilityWindow],
+                styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                 backing: .buffered,
                 defer: false
             )
             created.title = "NookBox · \(L("工具箱"))"
             created.titleVisibility = .hidden
             created.titlebarAppearsTransparent = true
+            created.titlebarSeparatorStyle = .none
             created.isReleasedWhenClosed = false
             created.isMovableByWindowBackground = true
             created.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-            created.backgroundColor = NSColor(hex: "F4F7FA")
-            created.minSize = NSSize(width: 760, height: 520)
+            created.appearance = model.appearanceMode.nsAppearance
+            created.backgroundColor = Palette.nsWindowBackground
+            created.minSize = NSSize(width: 820, height: 520)
             created.contentView = NSHostingView(
-                rootView: ToolboxView(onCopySuccess: { [weak created] in created?.close() })
-                    .environment(\.locale, AppLanguage.stored.locale)
+                rootView: ToolboxView(model: model, onCopySuccess: { [weak created] in created?.close() })
+                    .environment(\.locale, model.appLanguage.locale)
             )
             created.center()
             toolboxWindow = created
@@ -646,12 +715,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) })
             ?? NSScreen.main
         let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1200, height: 800)
-        let size = panel.frame.size
-        quickToolTopEdge = visible.maxY - 24
-        panel.setFrameOrigin(NSPoint(
-            x: visible.midX - size.width / 2,
-            y: (quickToolTopEdge ?? visible.maxY - 24) - size.height
-        ))
+        let allVisible = NSScreen.screens.map(\.visibleFrame)
+        let placement = LauncherWindowGeometry.initialFrame(
+            size: panel.frame.size,
+            defaultVisibleFrame: visible,
+            allVisibleFrames: allVisible.isEmpty ? [visible] : allVisible,
+            savedAnchor: LauncherWindowGeometry.storedAnchor()
+        )
+        quickToolTopEdge = placement.topEdge
+        panel.setFrameOrigin(placement.frame.origin)
     }
 
     private func resizeQuickToolWindow(to contentHeight: CGFloat) {
@@ -684,12 +756,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             quickToolTopEdge = panel.frame.maxY
         }
         let top = quickToolTopEdge ?? panel.frame.maxY
-        let midX = panel.frame.midX
-        let targetFrame = NSRect(
-            x: midX - targetSize.width / 2,
-            y: top - targetSize.height,
-            width: targetSize.width,
-            height: targetSize.height
+        let screenVisible = (NSScreen.screens.first { $0.frame.contains(CGPoint(x: panel.frame.midX, y: top - 20)) }
+            ?? panel.screen ?? NSScreen.main)?.visibleFrame
+        let targetFrame = LauncherWindowGeometry.resizedFrame(
+            currentFrame: panel.frame,
+            targetSize: targetSize,
+            pinnedTopEdge: top,
+            visibleFrame: screenVisible
         )
         panel.setFrame(targetFrame, display: true)
     }
@@ -700,6 +773,54 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         if restoringFocus { restoreFocus(to: quickToolReturnWindow, or: quickToolReturnApplication) }
         quickToolReturnApplication = nil
         quickToolReturnWindow = nil
+    }
+
+    /// Copies a launcher result and pastes it where the user was typing. The
+    /// app that owned the caret is reactivated first, because the launcher
+    /// panel took key focus while it was open.
+    private func insertLauncherText(_ text: String) -> String? {
+        do {
+            try clipboard.copyText(text, successMessage: "已复制：\(String(text.prefix(60)))")
+        } catch {
+            return error.localizedDescription
+        }
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        let target = quickToolReturnApplication?.processIdentifier == ownPID ? nil : quickToolReturnApplication
+        // The launcher hides the main window, so the return target can be
+        // NookBox itself when it was opened from the menu bar while a NookBox
+        // window was frontmost. In that case only the window that held a
+        // focused text field keeps focus; otherwise hand it back to the app
+        // the user was typing in before NookBox came forward.
+        guard quickToolReturnWindow == nil, let target, !target.isTerminated else {
+            closeQuickToolWindow(restoringFocus: true)
+            return nil
+        }
+        closeQuickToolWindow(restoringFocus: true)
+        let pid = target.processIdentifier
+        SelectedTextReader.diagnose("launcher insert -> pid \(pid) (\(target.localizedName ?? "?")) trusted=\(SelectedTextReader.isTrusted)")
+        Task { @MainActor in
+            for _ in 0..<40 {
+                if NSWorkspace.shared.frontmostApplication?.processIdentifier == pid { break }
+                target.activate(options: [])
+                do { try await Task.sleep(for: .milliseconds(25)) } catch { return }
+            }
+            guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else {
+                SelectedTextReader.diagnose("pid \(pid) never became frontmost; skip paste")
+                return
+            }
+            guard SelectedTextReader.isTrusted else {
+                SelectedTextReader.diagnose("pid \(pid) not trusted for accessibility; skip paste")
+                return
+            }
+            guard SelectedTextReader.hasTextInsertionPoint(in: pid) else { return }
+            do { try await Task.sleep(for: .milliseconds(120)) } catch { return }
+            guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else {
+                SelectedTextReader.diagnose("pid \(pid) lost focus before paste; skip")
+                return
+            }
+            _ = SelectedTextReader.requestPaste(in: pid)
+        }
+        return nil
     }
 
     private func requestSelectionAccess(for feature: String) {
@@ -760,11 +881,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             panel.hidesOnDeactivate = true
             panel.level = .floating
             panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-            panel.backgroundColor = NSColor(hex: "F4F7FA")
-            panel.contentView = NSHostingView(rootView: ClipboardPanelView(history: clipboard,
+            panel.appearance = model.appearanceMode.nsAppearance
+            panel.backgroundColor = Palette.nsWindowBackground
+            panel.contentView = NSHostingView(rootView: ClipboardPanelView(model: model, history: clipboard,
                 onCopy: { [weak self] entry in self?.copyClipboardEntry(entry) },
                 onClose: { [weak self] in self?.closeClipboardWindow() })
-                .environment(\.locale, AppLanguage.stored.locale))
+                .environment(\.locale, model.appLanguage.locale))
             panel.center()
             clipboardWindow = panel
         }
@@ -797,7 +919,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             created.hidesOnDeactivate = true
             created.level = .floating
             created.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-            created.backgroundColor = NSColor(hex: "F4F7FA")
+            created.appearance = model.appearanceMode.nsAppearance
+            created.backgroundColor = Palette.nsWindowBackground
             created.minSize = NSSize(width: 560, height: 520)
             created.contentView = NSHostingView(rootView: QuickActionsView(
                 model: model,
@@ -1182,10 +1305,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         model.activeEditor = "editor"
         if editorWindow == nil {
             let panel = CaptureEditorWindow(contentRect: NSRect(x: 0, y: 0, width: 980, height: 760),
-                                 styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                                 styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                                  backing: .buffered, defer: false)
             panel.title = "NookBox · \(L("快速编辑"))"
-            panel.backgroundColor = NSColor(hex: "F4F7FA")
+            panel.toolbar = nil
+            panel.tabbingMode = .disallowed
+            panel.titleVisibility = .hidden
+            panel.titlebarAppearsTransparent = true
+            panel.titlebarSeparatorStyle = .none
+            panel.isMovableByWindowBackground = true
+            panel.appearance = model.appearanceMode.nsAppearance
+            panel.backgroundColor = Palette.nsWindowBackground
             panel.isReleasedWhenClosed = false
             panel.delegate = self
             panel.contentView = NSHostingView(
@@ -1456,7 +1586,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         border.ignoresMouseEvents = true
         border.level = .floating
         border.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        border.contentView = NSHostingView(rootView: Rectangle().stroke(Color.green.opacity(0.8), lineWidth: 2))
+        border.contentView = NSHostingView(rootView: ScrollCaptureRegionBorderView())
         border.orderFront(nil)
         scrollBorder = border
         let visible = screen.visibleFrame
@@ -1778,6 +1908,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             panel.title = title(for: panel.contentRect(forFrameRect: panel.frame).width)
         }
         view.onCopy = { [weak self] in _ = try? self?.clipboard.copyImage(image) }
+        view.onClose = { [weak self, weak panel] in
+            guard let self, let panel else { return }
+            self.closePinnedWindow(panel)
+        }
         panel.contentView = view
         panel.contentAspectRatio = NSSize(width: image.size.width, height: image.size.height)
         panel.setFrame(frame, display: false)
@@ -1787,10 +1921,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         panel.makeFirstResponder(view)
     }
 
-    private func closePinnedWindow(_ window: NSWindow) {
-        pinnedWindows.removeAll { $0 === window }
-        window.orderOut(nil)
-        window.close()
+    private func closePinnedWindow(_ target: NSWindow) {
+        pinnedWindows.removeAll { $0 === target }
+        target.orderOut(nil)
+        target.close()
+        if let remaining = pinnedWindows.last(where: { $0.isVisible }) {
+            remaining.makeKeyAndOrderFront(nil)
+            return
+        }
+        let otherWindows: [NSWindow?] = [
+            window, finderActions.window, quickToolWindow, quickActionsWindow,
+            toolboxWindow, clipboardWindow, selectionTranslationPanel,
+            recordingWindow, scrollPanel, overlayWindow, editorWindow
+        ]
+        if !otherWindows.compactMap({ $0 }).contains(where: { $0.isVisible }),
+           let external = lastExternalApplication,
+           external.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+            external.activate(options: [])
+        }
     }
 
     private static func resizePinnedWindow(_ panel: NSWindow, imageAspectRatio: CGFloat,
@@ -1849,6 +1997,7 @@ private final class PinnedImageView: NSView {
     private var drag = ManualWindowDrag()
     var onZoom: ((CGFloat, CGPoint) -> Void)?
     var onCopy: (() -> Void)?
+    var onClose: (() -> Void)?
 
     private lazy var closeButton: NSButton = controlButton(
         symbol: "xmark", label: L("关闭贴图"), action: #selector(closePinnedImage)
@@ -1981,7 +2130,32 @@ private final class PinnedImageView: NSView {
         updateControlVisibility()
     }
 
+    private var protectedControlRects: [CGRect] {
+        var rects: [CGRect] = []
+        if !opacityPanel.isHidden { rects.append(opacityPanel.frame) }
+        if isHovering {
+            rects.append(closeButton.frame)
+            rects.append(opacityButton.frame)
+        }
+        return rects
+    }
+
     override func mouseDown(with event: NSEvent) {
+        let point = convert(event.locationInWindow, from: nil)
+        let controls = protectedControlRects
+        if PinnedWindowGeometry.shouldCloseOnClick(
+            clickCount: event.clickCount,
+            modifiers: event.modifierFlags,
+            point: point,
+            protectedRects: controls
+        ) {
+            drag.end()
+            closePinnedImage()
+            return
+        }
+        guard !controls.contains(where: { $0.contains(point) }) else {
+            return
+        }
         NSApp.activate(ignoringOtherApps: true)
         window?.makeKey()
         if let window { drag.begin(event, window: window) }
@@ -2048,7 +2222,11 @@ private final class PinnedImageView: NSView {
     }
 
     @objc private func closePinnedImage() {
-        window?.close()
+        if let onClose {
+            onClose()
+        } else {
+            window?.close()
+        }
     }
 
     @objc private func toggleOpacityControls() {

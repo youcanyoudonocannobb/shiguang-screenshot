@@ -11,58 +11,102 @@ struct RecordingStatusView: View {
     var onCancel: () -> Void
 
     var body: some View {
-        VStack(spacing: 2) {
-            HStack(spacing: 9) {
+        VStack(spacing: 4) {
+            HStack(spacing: 8) {
                 // Labels let drags through to the bar's drag surface; only the
                 // buttons take clicks.
                 Group {
-                    Circle().fill(session.phase == .paused ? Palette.warning : Color(hex: "D46A66")).frame(width: 7, height: 7)
-                    Text(verbatim: session.format == .gif ? "GIF" : "MP4").font(.system(size: 11, weight: .semibold))
+                    VStack(spacing: 3) {
+                        ForEach(0..<3, id: \.self) { _ in
+                            HStack(spacing: 3) {
+                                Circle().fill(Palette.muted.opacity(0.65)).frame(width: 2.5, height: 2.5)
+                                Circle().fill(Palette.muted.opacity(0.65)).frame(width: 2.5, height: 2.5)
+                            }
+                        }
+                    }
+                    .frame(width: 12, height: 24)
+                    .accessibilityHidden(true)
+
+                    Circle()
+                        .fill(session.phase == .paused ? Palette.warning : Palette.danger)
+                        .frame(width: 7.5, height: 7.5)
+                    Text(verbatim: session.format == .gif ? "GIF" : "MP4")
+                        .font(.system(size: 11, weight: .bold, design: .monospaced))
+                        .foregroundStyle(Palette.secondaryInk)
+                        .padding(.horizontal, 6)
+                        .frame(height: 20)
+                        .background(Palette.controlBg, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 5, style: .continuous).stroke(Palette.line, lineWidth: 1))
                     TimelineView(.periodic(from: .now, by: 0.25)) { _ in
                         let seconds = Int(recorder.elapsedSeconds)
                         Text(verbatim: String(format: "%02d:%02d", seconds / 60, seconds % 60))
-                            .font(.system(size: 12, weight: .medium, design: .monospaced))
+                            .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(Palette.ink)
                     }
                     Spacer()
                     if [.starting, .pausing, .stopping, .copying].contains(session.phase) { ProgressView().controlSize(.small) }
-                    if session.phase == .paused { Text("已暂停").font(.system(size: 10)).foregroundStyle(Palette.warning) }
+                    if session.phase == .paused {
+                        Text("已暂停")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(Palette.warning)
+                    }
                 }
                 .allowsHitTesting(false)
                 if session.phase == .ready {
                     Button(action: onStart) { Image(systemName: "record.circle") }
+                        .buttonStyle(RecordingControlStyle())
                         .help("开始录制").accessibilityLabel("开始录制")
                 }
                 if session.phase == .recording || session.phase == .paused {
                     Button(action: onPause) { Image(systemName: session.phase == .paused ? "play.fill" : "pause.fill") }
+                        .buttonStyle(RecordingControlStyle())
                         .help(L(session.phase == .paused ? "继续录制" : "暂停录制"))
                         .accessibilityLabel(L(session.phase == .paused ? "继续录制" : "暂停录制"))
                     Button(action: onStop) { Image(systemName: "stop.fill") }
+                        .buttonStyle(RecordingControlStyle())
                         .help("停止并复制").accessibilityLabel("停止并复制")
                 }
-                Rectangle().fill(.white.opacity(0.2)).frame(width: 1, height: 18).allowsHitTesting(false)
-                Button(action: onCancel) { Image(systemName: "xmark").foregroundStyle(Color(hex: "E28B86")) }
+                Rectangle().fill(Palette.line).frame(width: 1, height: 18).allowsHitTesting(false)
+                Button(action: onCancel) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(Palette.danger)
+                }
+                .buttonStyle(RecordingControlStyle())
                     .help("取消录制").accessibilityLabel("取消录制")
-                Button(action: onConfirm) { Image(systemName: "checkmark").foregroundStyle(Color(hex: "82C9A6")) }
+                Button(action: onConfirm) {
+                    HStack(spacing: 4) {
+                        Image(systemName: "checkmark")
+                            .font(.system(size: 11, weight: .bold))
+                    }
+                    .foregroundStyle(.white)
+                    .frame(width: 32, height: 28)
+                    .background(
+                        LinearGradient(colors: [Palette.accentTop, Palette.accentDeep],
+                                       startPoint: .top, endPoint: .bottom),
+                        in: RoundedRectangle(cornerRadius: 6.5, style: .continuous)
+                    )
+                    .overlay(RoundedRectangle(cornerRadius: 6.5, style: .continuous)
+                        .stroke(Color.white.opacity(0.18), lineWidth: 0.75))
+                }
+                .buttonStyle(.plain)
+                .opacity([.recording, .paused, .review].contains(session.phase) ? 1 : 0.4)
                     .disabled(![.recording, .paused, .review].contains(session.phase))
                     .help("复制到剪贴板").accessibilityLabel("复制到剪贴板")
-                Image(systemName: "line.3.horizontal")
-                    .font(.system(size: 10))
-                    .foregroundStyle(.white.opacity(0.55))
-                    .frame(width: 28, height: 28)
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
             }
-            .buttonStyle(RecordingControlStyle()).font(.system(size: 14, weight: .medium))
-            .padding(.horizontal, 12).frame(height: 42)
+            .font(.system(size: 13, weight: .medium))
+            .padding(.horizontal, 10).frame(height: 42)
             .background(WindowDragHandle())
-            .background(Palette.overlay, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            .background { PorcelainBarBackground(cornerRadius: 10, shadowRadius: 10, shadowY: 4) }
             if let error = session.copyError {
-                Text(error).font(.system(size: 11)).foregroundStyle(.white.opacity(0.85)).lineLimit(2)
+                Text(error).font(.system(size: 11)).foregroundStyle(Palette.danger).lineLimit(2)
                     .padding(8).frame(maxWidth: .infinity)
-                    .background(Palette.overlay, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .background { PorcelainBarBackground(cornerRadius: 8, shadowRadius: 8, shadowY: 3) }
             }
         }
-        .foregroundStyle(.white).preferredColorScheme(.dark)
+        .foregroundStyle(Palette.ink)
+        .tint(Palette.accent)
+        .preferredColorScheme(AppAppearanceMode.stored.preferredColorScheme)
     }
 }
 private struct WindowDragHandle: NSViewRepresentable {
@@ -84,13 +128,16 @@ struct ManualWindowDrag {
         isActive = true
     }
 
-    mutating func drag(_ event: NSEvent, window: NSWindow) {
+    mutating func drag(_ event: NSEvent, window: NSWindow, useVisibleFrame: Bool = false) {
         guard isActive else { return }
         let mouse = Self.globalLocation(of: event)
         let proposed = CGPoint(x: originStart.x + mouse.x - mouseStart.x,
                                y: originStart.y + mouse.y - mouseStart.y)
         let screen = NSScreen.screens.first { $0.frame.contains(mouse) } ?? window.screen ?? NSScreen.main
-        guard let screenFrame = screen?.frame else { window.setFrameOrigin(proposed); return }
+        guard let screenFrame = (useVisibleFrame ? screen?.visibleFrame : screen?.frame) else {
+            window.setFrameOrigin(proposed)
+            return
+        }
         window.setFrameOrigin(Self.constrained(proposed, size: window.frame.size, screen: screenFrame))
     }
 
@@ -145,9 +192,15 @@ private final class DraggableView: NSView {
 
 private struct RecordingControlStyle: ButtonStyle {
     @Environment(\.isEnabled) var enabled
+    @StoredState private var hovered = false
     func makeBody(configuration: Configuration) -> some View {
-        configuration.label.frame(width: 26, height: 28)
-            .background(configuration.isPressed ? .white.opacity(0.2) : .clear, in: RoundedRectangle(cornerRadius: 5))
+        configuration.label
+            .foregroundStyle(Palette.ink)
+            .frame(width: 28, height: 28)
+            .background(configuration.isPressed ? Palette.line : (hovered ? Palette.controlHover : .clear),
+                        in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
             .opacity(enabled ? 1 : 0.35)
+            .onHover { hovered = $0 }
     }
 }

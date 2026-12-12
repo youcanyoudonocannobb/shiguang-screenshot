@@ -330,11 +330,83 @@ enum PinnedWindowGeometry {
                               width: frameSize.width, height: frameSize.height)
         return CaptureSelectionGeometry.clamped(proposed, to: visibleFrame.insetBy(dx: 4, dy: 4))
     }
+
+    static func shouldCloseOnClick(clickCount: Int, modifiers: NSEvent.ModifierFlags,
+                                   point: CGPoint, protectedRects: [CGRect]) -> Bool {
+        guard clickCount >= 2 else { return false }
+        guard modifiers.intersection([.control]).isEmpty else { return false }
+        return !protectedRects.contains(where: { $0.contains(point) })
+    }
+}
+
+enum LauncherWindowGeometry {
+    struct Anchor: Equatable {
+        let midX: CGFloat
+        let topY: CGFloat
+    }
+
+    private static let midXKey = "launcherWindowAnchorMidX"
+    private static let topYKey = "launcherWindowAnchorTopY"
+    private static let hasCustomKey = "launcherWindowHasCustomAnchor"
+
+    static func saveAnchor(for frame: CGRect, in defaults: UserDefaults = .standard) {
+        defaults.set(Double(frame.midX), forKey: midXKey)
+        defaults.set(Double(frame.maxY), forKey: topYKey)
+        defaults.set(true, forKey: hasCustomKey)
+    }
+
+    static func storedAnchor(in defaults: UserDefaults = .standard) -> Anchor? {
+        guard defaults.bool(forKey: hasCustomKey) else { return nil }
+        return Anchor(
+            midX: CGFloat(defaults.double(forKey: midXKey)),
+            topY: CGFloat(defaults.double(forKey: topYKey))
+        )
+    }
+
+    static func initialFrame(size: CGSize,
+                             defaultVisibleFrame: CGRect,
+                             allVisibleFrames: [CGRect],
+                             savedAnchor: Anchor?) -> (frame: CGRect, topEdge: CGFloat) {
+        if let saved = savedAnchor {
+            let probePoint = CGPoint(x: saved.midX, y: saved.topY - min(size.height / 2, 33))
+            if let matchedScreen = allVisibleFrames.first(where: { $0.insetBy(dx: -120, dy: -40).contains(probePoint) }) {
+                let keep: CGFloat = 40
+                let rawOrigin = CGPoint(x: saved.midX - size.width / 2, y: saved.topY - size.height)
+                let x = min(max(rawOrigin.x, matchedScreen.minX - size.width + keep), matchedScreen.maxX - keep)
+                let y = min(max(rawOrigin.y, matchedScreen.minY), matchedScreen.maxY - size.height)
+                let frame = CGRect(x: x, y: y, width: size.width, height: size.height)
+                return (frame, frame.maxY)
+            }
+        }
+        let topEdge = defaultVisibleFrame.maxY - 24
+        let origin = CGPoint(
+            x: defaultVisibleFrame.midX - size.width / 2,
+            y: topEdge - size.height
+        )
+        return (CGRect(origin: origin, size: size), topEdge)
+    }
+
+    static func resizedFrame(currentFrame: CGRect,
+                             targetSize: CGSize,
+                             pinnedTopEdge: CGFloat,
+                             visibleFrame: CGRect?) -> CGRect {
+        let x = currentFrame.midX - targetSize.width / 2
+        var y = pinnedTopEdge - targetSize.height
+        if let visible = visibleFrame {
+            y = max(visible.minY + 8, min(y, visible.maxY - targetSize.height))
+        }
+        return CGRect(x: x, y: y, width: targetSize.width, height: targetSize.height)
+    }
+}
+
+enum ScrollCaptureChrome {
+    /// Theme light-blue border used for the fixed long-screenshot region frame.
+    static let borderNSColor = NSColor(srgbRed: 0.36, green: 0.67, blue: 0.98, alpha: 0.92)
 }
 
 enum SelectionChrome {
-    static let accent = NSColor(srgbRed: 0.25, green: 0.77, blue: 0.94, alpha: 1)
-    static let mask = NSColor(srgbRed: 0.025, green: 0.075, blue: 0.11, alpha: 0.52)
+    static let accent = NSColor(srgbRed: 0.047, green: 0.431, blue: 0.953, alpha: 1)
+    static let mask = NSColor(srgbRed: 0.03, green: 0.05, blue: 0.09, alpha: 0.46)
 
     static func draw(in rect: CGRect, context: CGContext, showsHandles: Bool = true) {
         guard rect.width > 0, rect.height > 0 else { return }

@@ -44,19 +44,26 @@ private final class ScreenRegionEditorView: NSView {
     private var subscription: AnyCancellable?
     private var refreshScheduled = false
     private var cachedToolbarSize = CGSize.zero
+    private var toolbarManualOrigin: CGPoint?
+    private var toolbarDragStartMouse = CGPoint.zero
+    private var toolbarDragStartOrigin = CGPoint.zero
+    private var holdingSpacePreview = false
+    private var spaceReleaseMonitor: Any?
     private let decoration = SelectionDecorationView()
-    private let toolbar: NSHostingView<AnyView>
+    private var toolbar: NSHostingView<AnyView>!
 
     init(snapshot: NSImage, screen: NSScreen, selection: CGRect, model: AppModel) {
         self.snapshot = snapshot
         self.screen = screen
         self.selection = selection
         self.model = model
-        toolbar = NSHostingView(rootView: AnyView(
-            ScreenCaptureToolbar(model: model)
-                .environment(\.locale, model.appLanguage.locale)
-        ))
         super.init(frame: CGRect(origin: .zero, size: screen.frame.size))
+        toolbar = NSHostingView(rootView: AnyView(
+            ScreenCaptureToolbar(model: model) { [weak self] mouseInWindow, phase in
+                self?.dragToolbar(mouseInWindow: mouseInWindow, phase: phase)
+            }
+            .environment(\.locale, model.appLanguage.locale)
+        ))
         addSubview(canvas)
         addSubview(decoration)
         addSubview(toolbar)
@@ -72,7 +79,11 @@ private final class ScreenRegionEditorView: NSView {
             let delta = CGSize(width: event.locationInWindow.x - self.startPoint.x, height: event.locationInWindow.y - self.startPoint.y)
             self.changeSelection(CaptureSelectionGeometry.clamped(self.startRect.offsetBy(dx: delta.width, dy: delta.height), to: self.bounds))
         }
-        model.finishPendingAnnotation = { [weak canvas] in canvas?.commitPendingText() }
+        // ✓, pin, OCR and translate also take a size still being typed.
+        model.finishPendingAnnotation = { [weak canvas] in
+            canvas?.applyPendingToolbarStyle()
+            canvas?.commitPendingText()
+        }
         subscription = model.objectWillChange.sink { [weak self] _ in
             self?.scheduleRefresh()
         }
@@ -81,6 +92,13 @@ private final class ScreenRegionEditorView: NSView {
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
     override var acceptsFirstResponder: Bool { true }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil {
+            endSpacePreview(restoreVisibility: false)
+        }
+    }
 
     private func scheduleRefresh() {
         guard !refreshScheduled else { return }
@@ -121,8 +139,33 @@ private final class ScreenRegionEditorView: NSView {
         )
         // Grow upward so the hover label has room without moving the bar.
         frame.size.height += AnnotationToolbar.hoverSpace
+        if let manualOrigin = toolbarManualOrigin {
+            let safe = visible.insetBy(dx: 4, dy: 4)
+            frame.origin = CGPoint(
+                x: min(max(safe.minX, manualOrigin.x), max(safe.minX, safe.maxX - frame.width)),
+                y: min(max(safe.minY, manualOrigin.y), max(safe.minY, safe.maxY - frame.height))
+            )
+        }
         toolbar.frame = frame
         needsDisplay = true
+    }
+
+    private func dragToolbar(mouseInWindow: CGPoint, phase: NSEvent.Phase) {
+        if phase == .began {
+            toolbarDragStartMouse = mouseInWindow
+            toolbarDragStartOrigin = toolbar.frame.origin
+        }
+        let visible = screen.visibleFrame.offsetBy(dx: -screen.frame.minX, dy: -screen.frame.minY)
+        let safe = visible.insetBy(dx: 4, dy: 4)
+        let size = toolbar.frame.size
+        let proposedX = toolbarDragStartOrigin.x + mouseInWindow.x - toolbarDragStartMouse.x
+        let proposedY = toolbarDragStartOrigin.y + mouseInWindow.y - toolbarDragStartMouse.y
+        let clamped = CGPoint(
+            x: min(max(safe.minX, proposedX), max(safe.minX, safe.maxX - size.width)),
+            y: min(max(safe.minY, proposedY), max(safe.minY, safe.maxY - size.height))
+        )
+        toolbarManualOrigin = clamped
+        toolbar.frame.origin = clamped
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -170,6 +213,7 @@ private final class ScreenRegionEditorView: NSView {
 
     override func mouseDown(with event: NSEvent) {
         guard !model.isBusy else { return }
+        canvas.applyPendingToolbarStyle()
         canvas.commitPendingText()
         window?.makeFirstResponder(self)
         startPoint = event.locationInWindow
@@ -205,6 +249,8 @@ private final class ScreenRegionEditorView: NSView {
         guard rect != selection, let image = CaptureSelectionGeometry.crop(snapshot, rect: rect, displaySize: bounds.size) else { return }
         let previous = selection
         selection = rect
+        toolbarManualOrigin = nil
+        endSpacePreview(restoreVisibility: false)
         let global = rect.offsetBy(dx: screen.frame.minX, dy: screen.frame.minY)
         model.updateCaptureRegion(image, rect: global) { CaptureSelectionGeometry.remap($0, from: previous, to: rect) }
         // objectWillChange schedules one coalesced refresh for all published
@@ -212,6 +258,15 @@ private final class ScreenRegionEditorView: NSView {
     }
 
     override func keyDown(with event: NSEvent) {
+        if event.keyCode == 49,
+           event.modifierFlags.intersection([.command, .control, .option]).isEmpty,
+           let result = model.imageTranslation,
+           !model.isBusy {
+            if !event.isARepeat && result.showsTranslation {
+                beginSpacePreview()
+            }
+            return
+        }
         if event.keyCode == 53 { model.discardDraft(); return }
         if event.keyCode == 36 || event.keyCode == 76 { model.confirmDraft(); return }
         if event.modifierFlags.intersection([.command, .control, .option]).isEmpty,
@@ -248,14 +303,51 @@ private final class ScreenRegionEditorView: NSView {
             window?.invalidateCursorRects(for: self)
         }
     }
+
+    override func keyUp(with event: NSEvent) {
+        if event.keyCode == 49, holdingSpacePreview {
+            endSpacePreview(restoreVisibility: true)
+            return
+        }
+        super.keyUp(with: event)
+    }
+
+    private func beginSpacePreview() {
+        guard !holdingSpacePreview else { return }
+        holdingSpacePreview = true
+        model.setImageTranslationVisible(false)
+        spaceReleaseMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyUp) { [weak self] event in
+            guard let self else { return event }
+            if event.keyCode == 49 {
+                MainActor.assumeIsolated {
+                    self.endSpacePreview(restoreVisibility: true)
+                }
+            }
+            return event
+        }
+    }
+
+    private func endSpacePreview(restoreVisibility: Bool) {
+        if let spaceReleaseMonitor {
+            NSEvent.removeMonitor(spaceReleaseMonitor)
+            self.spaceReleaseMonitor = nil
+        }
+        guard holdingSpacePreview else { return }
+        holdingSpacePreview = false
+        if restoreVisibility, model.imageTranslation != nil {
+            model.setImageTranslationVisible(true)
+        }
+    }
 }
 
 private struct ScreenCaptureToolbar: View {
     @ObservedObject var model: AppModel
+    var onDragToolbar: ((CGPoint, NSEvent.Phase) -> Void)? = nil
     var body: some View {
         VStack(spacing: 0) {
             Color.clear.frame(height: AnnotationToolbar.hoverSpace)
-            AnnotationToolbar(model: model, showsSelectionTools: false)
+            AnnotationToolbar(model: model, showsSelectionTools: false, showsChevrons: false,
+                              onDragToolbar: onDragToolbar)
         }
         .fixedSize()
     }
@@ -278,9 +370,9 @@ private final class SelectionDecorationView: NSView {
         let y = selection.maxY + size.height + 8 < bounds.maxY ? selection.maxY + 4 : selection.maxY - size.height - 8
         let badge = CGRect(x: min(selection.minX, bounds.maxX - size.width - 16),
                            y: y, width: size.width + 16, height: size.height + 7)
-        NSColor(hex: "172A38").withAlphaComponent(0.88).setFill()
+        NSColor(srgbRed: 0.082, green: 0.094, blue: 0.118, alpha: 0.92).setFill()
         NSBezierPath(roundedRect: badge, xRadius: 6, yRadius: 6).fill()
-        NSColor.white.withAlphaComponent(0.12).setStroke()
+        NSColor.white.withAlphaComponent(0.15).setStroke()
         let badgeBorder = NSBezierPath(roundedRect: badge, xRadius: 6, yRadius: 6)
         badgeBorder.lineWidth = 0.8
         badgeBorder.stroke()

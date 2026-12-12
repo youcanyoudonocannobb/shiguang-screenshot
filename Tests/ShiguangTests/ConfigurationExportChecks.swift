@@ -14,6 +14,11 @@ private func object(_ value: Any?) throws -> [String: Any] {
     return object
 }
 
+private func require<T>(_ value: T?, _ message: String) throws -> T {
+    guard let value else { throw CheckFailure(message: message) }
+    return value
+}
+
 @main
 struct ConfigurationExportChecks {
     static func fixture(icon: Data? = Data([0, 255, 137, 80])) -> ConfigurationExport {
@@ -30,7 +35,13 @@ struct ConfigurationExportChecks {
                              translate: .init(key: "T"), clipboard: .init(key: "V"),
                              clipboardTranslate: .init(key: "C"), selectionTranslate: .init(key: "D"),
                              launcher: .init(key: "SPACE", option: true, shift: false)),
-            quickInput: .init(variableNamingStyle: "snake"),
+            quickInput: .init(variableNamingStyle: "snake", customActions: [
+                .init(id: UUID(uuidString: "8E1B2C3D-0000-4000-8000-000000000001")!,
+                      title: "测试账号", keyword: "testuser", template: "${姓名} ${手机号} ${邮箱}")
+            ], customVariables: [
+                .init(id: UUID(uuidString: "8E1B2C3D-0000-4000-8000-000000000003")!,
+                      name: "科室", kind: .list, values: "内科\n外科")
+            ]),
             finderActions: .init(coverage: "selectedFolder", selectedFolderPath: "/Users/test/项目 空间",
                                  menuDepth: 2,
                                  favoriteFolders: [.init(path: "/Users/test/下载", systemTitle: "下载", symbol: "folder")],
@@ -55,6 +66,19 @@ struct ConfigurationExportChecks {
         let translation = try object(settings["translation"])
         try require(translation["aiInstructions"] as? String == "保留术语、引号 \" 和换行\n第二行", "Unicode, quotes, and newlines survive encoding")
         try require(translation["aiBaseURL"] as? String == "http://127.0.0.1:8080/v1", "Local endpoint is preserved")
+        let quickInput = try object(settings["quickInput"])
+        let actions = try require(quickInput["customActions"] as? [[String: Any]],
+                                  "Custom quick actions are exported")
+        try require(actions.first?["title"] as? String == "测试账号" &&
+                    actions.first?["keyword"] as? String == "testuser" &&
+                    actions.first?["template"] as? String == "${姓名} ${手机号} ${邮箱}",
+                    "Custom quick action fields survive encoding")
+        let variables = try require(quickInput["customVariables"] as? [[String: Any]],
+                                    "Custom variables are exported")
+        try require(variables.first?["name"] as? String == "科室" &&
+                    variables.first?["kind"] as? String == "list" &&
+                    variables.first?["values"] as? String == "内科\n外科",
+                    "Custom variable fields survive encoding")
         let shortcuts = try object(settings["shortcuts"])
         try require(shortcuts.count == 6, "All six shortcuts are included")
         let decoder = JSONDecoder()

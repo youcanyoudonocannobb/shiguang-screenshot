@@ -1,14 +1,19 @@
+import AppKit
 import SwiftUI
 import Translation
 
 struct AnnotationToolbar: View {
     /// Transparent room kept above the bar for the hover label.
     static let hoverSpace: CGFloat = 30
-    static let minimumWidth: CGFloat = 800
+    static let minimumWidth: CGFloat = 790
 
     @ObservedObject var model: AppModel
     var showsSelectionTools = true
+    /// The on-screen selection bar hides the small drop-down arrows; its
+    /// buttons still open their options, the arrows only added noise there.
+    var showsChevrons = true
     var showsCompletion = true
+    var onDragToolbar: ((CGPoint, NSEvent.Phase) -> Void)? = nil
     @StoredState private var showsRecordingOptions = false
     @StoredState private var showsScrollOptions = false
     @StoredState private var showsTranslateOptions = false
@@ -24,19 +29,118 @@ struct AnnotationToolbar: View {
     private static let primaryMarkTools = MarkTool.toolbarOrder
     private static let markColors = [
         "F45C93", "F05A52", "F29A38", "F1CF45",
-        "58B75B", "3F7EE0", "111111", "FFFFFF"
+        "58B75B", "0C6EF3", "111111", "FFFFFF"
     ]
 
     var body: some View {
-        HStack(spacing: 8) {
-            annotationCluster
-            actionCluster
+        HStack(spacing: 2) {
+            if let onDragToolbar {
+                ToolbarDragGrip(onDrag: onDragToolbar)
+                    .padding(.leading, 2)
+                    .padding(.trailing, 1)
+            }
+            if showsSelectionTools {
+                action("移动选区", symbol: "cursorarrow", selected: model.tool == .pointer) {
+                    model.finishPendingToolbarEdits()
+                    model.tool = .pointer
+                    styleTool = nil
+                    model.resetViewport()
+                }
+            }
+            ForEach(Self.primaryMarkTools, id: \.self) { tool in
+                markToolButton(tool)
+            }
+            moreToolsButton
+
+            clusterDivider
+
+            action("撤销", symbol: "arrow.uturn.backward") { model.undo() }
+                .disabled(!model.canUndo)
+            action("重做", symbol: "arrow.uturn.forward") { model.redo() }
+                .disabled(!model.canRedo)
+
+            clusterDivider
+
+            action(model.isRecognizing ? "取消文字识别" : "文字识别",
+                   symbol: model.isRecognizing ? "stop.circle" : "text.viewfinder") {
+                if model.isRecognizing { model.cancelRecognition() }
+                else { model.recognizeInWindow() }
+            }
+            .disabled(model.isBusy && !model.isRecognizing)
+
+            action("识别二维码", symbol: "qrcode.viewfinder") {
+                model.recognizeQRCodes()
+            }
+            .disabled(model.isBusy)
+
+            translateButton
+
+            action("长截图", symbol: "rectangle.expand.vertical", showsChevron: true) {
+                showsScrollOptions.toggle()
+            }
+            .disabled(model.isBusy && !model.isRecognizing)
+            .popover(isPresented: $showsScrollOptions, arrowEdge: .top) {
+                CaptureOptionsPanel(model: model, title: "长截图") {
+                    CaptureOptionButton("自动滚动并拼接", detail: "自动向下滚动并连接画面", symbol: "arrow.down") {
+                        showsScrollOptions = false
+                        model.captureScrolling(.automatic)
+                    }
+                    CaptureOptionButton("跟随鼠标手动滚动", detail: "按自己的节奏滚动页面（支持长按 S）", symbol: "hand.point.up") {
+                        showsScrollOptions = false
+                        model.captureScrolling(.manual)
+                    }
+                }
+            }
+
+            action("录制", symbol: "video", showsChevron: true) {
+                showsRecordingOptions.toggle()
+            }
+            .disabled(model.isBusy && !model.isRecognizing)
+            .popover(isPresented: $showsRecordingOptions, arrowEdge: .top) {
+                CaptureOptionsPanel(model: model, title: "录制") {
+                    CaptureOptionButton("MP4 视频", detail: "30 帧/秒", symbol: "film") {
+                        showsRecordingOptions = false
+                        model.record(.video)
+                    }
+                    CaptureOptionButton("GIF 动图", detail: "10 帧/秒", symbol: "photo.on.rectangle.angled") {
+                        showsRecordingOptions = false
+                        model.record(.gif)
+                    }
+                }
+            }
+
+            clusterDivider
+
+            action("打开剪贴板", symbol: "doc.on.clipboard") { model.showClipboard?() }
+            action("钉住到桌面", symbol: "pin") {
+                model.requestPin()
+            }
+            .disabled(model.isBusy)
+
+            if showsCompletion, model.draftImage != nil {
+                clusterDivider
+                cancelButton("取消截图") {
+                    model.discardDraft()
+                }
+                copyConfirmButton {
+                    model.confirmDraft()
+                }
+            } else if showsCompletion {
+                clusterDivider
+                cancelButton("关闭截图") {
+                    model.closeEditor()
+                }
+            }
         }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 5)
+        .background { PorcelainBarBackground(cornerRadius: 10, shadowRadius: 12, shadowY: 4) }
         .overlay(alignment: .topLeading) { hoverChip }
         .coordinateSpace(name: "annotationToolbar")
         .fixedSize(horizontal: true, vertical: true)
-        .tint(.white)
-        .preferredColorScheme(.dark)
+        .foregroundStyle(Palette.ink)
+        .tint(Palette.accent)
+        .preferredColorScheme(model.appearanceMode.preferredColorScheme)
         .animation(.easeOut(duration: 0.12), value: hoveredTitle)
         .animation(.easeOut(duration: 0.12), value: model.imageTranslationFeedback)
         .onChange(of: model.tool) { _, tool in
@@ -74,89 +178,15 @@ struct AnnotationToolbar: View {
         }
     }
 
-    private var annotationCluster: some View {
-        toolbarCluster {
-            if showsSelectionTools {
-                action("移动选区", symbol: "cursorarrow", selected: model.tool == .pointer) {
-                    model.tool = .pointer
-                    styleTool = nil
-                    model.resetViewport()
-                }
-            }
-            ForEach(Self.primaryMarkTools, id: \.self) { tool in
-                markToolButton(tool)
-            }
-            moreToolsButton
-        }
-    }
-
-    private var actionCluster: some View {
-        toolbarCluster {
-            action("撤销", symbol: "arrow.uturn.backward") { model.undo() }.disabled(!model.canUndo)
-            action("重做", symbol: "arrow.uturn.forward") { model.redo() }.disabled(!model.canRedo)
-            clusterDivider
-            action(model.isRecognizing ? "取消文字识别" : "文字识别", symbol: model.isRecognizing ? "stop.circle" : "text.viewfinder") {
-                if model.isRecognizing { model.cancelRecognition() }
-                else { model.recognizeInWindow() }
-            }.disabled(model.isBusy && !model.isRecognizing)
-            translateButton
-            action("长截图", symbol: "rectangle.expand.vertical") { showsScrollOptions.toggle() }
-                .disabled(model.isBusy && !model.isRecognizing)
-                .popover(isPresented: $showsScrollOptions, arrowEdge: .top) {
-                    CaptureOptionsPanel(title: "长截图") {
-                        CaptureOptionButton("自动滚动并拼接", detail: "自动向下滚动并连接画面", symbol: "arrow.down") {
-                            showsScrollOptions = false
-                            model.captureScrolling(.automatic)
-                        }
-                        CaptureOptionButton("跟随鼠标手动滚动", detail: "按自己的节奏滚动页面", symbol: "hand.point.up") {
-                            showsScrollOptions = false
-                            model.captureScrolling(.manual)
-                        }
-                    }
-                }
-            action("录制", symbol: "record.circle") { showsRecordingOptions.toggle() }
-                .disabled(model.isBusy && !model.isRecognizing)
-                .popover(isPresented: $showsRecordingOptions, arrowEdge: .top) {
-                    CaptureOptionsPanel(title: "录制") {
-                        CaptureOptionButton("MP4 视频", detail: "30 帧/秒", symbol: "film") {
-                            showsRecordingOptions = false
-                            model.record(.video)
-                        }
-                        CaptureOptionButton("GIF 动图", detail: "10 帧/秒", symbol: "photo.on.rectangle.angled") {
-                            showsRecordingOptions = false
-                            model.record(.gif)
-                        }
-                    }
-                }
-            clusterDivider
-            action("打开剪贴板", symbol: "doc.on.clipboard") { model.showClipboard?() }
-            action("钉住到桌面", symbol: "pin") {
-                model.requestPin()
-            }
-            .disabled(model.isBusy)
-            if showsCompletion, model.draftImage != nil {
-                clusterDivider
-                completionAction("取消截图", symbol: "xmark", prominent: false) {
-                    model.discardDraft()
-                }
-                completionAction("复制到剪贴板并完成", symbol: "checkmark", prominent: true) {
-                    model.confirmDraft()
-                }
-            } else if showsCompletion {
-                clusterDivider
-                action("关闭截图 (Esc)", symbol: "xmark") { model.closeEditor() }
-            }
-        }
-    }
-
     private func markToolButton(_ tool: MarkTool) -> some View {
-        Group {
+        let hasPopover = tool != .picker
+        return Group {
             if tool == .text {
-                action(tool.title, text: "T", selected: model.tool == tool) {
+                action(tool.title, text: "T", selected: model.tool == tool, showsChevron: hasPopover) {
                     chooseMarkTool(tool)
                 }
             } else {
-                action(tool.title, symbol: tool.symbol, selected: model.tool == tool) {
+                action(tool.title, symbol: tool.symbol, selected: model.tool == tool, showsChevron: hasPopover) {
                     chooseMarkTool(tool)
                 }
             }
@@ -181,10 +211,12 @@ struct AnnotationToolbar: View {
             if translatingImage {
                 ProgressView()
                     .controlSize(.small)
-                    .frame(width: 28, height: 30)
+                    .frame(width: 28, height: 28)
                     .contentShape(RoundedRectangle(cornerRadius: 6))
             } else {
-                icon(translatingText ? "stop.circle" : "character.bubble", selected: showsTranslation)
+                icon(translatingText ? "stop.circle" : "character.bubble",
+                     selected: showsTranslation,
+                     showsChevron: !translatingText)
             }
         }
         .disabled(model.isBusy && !translatingImage && !translatingText)
@@ -192,10 +224,10 @@ struct AnnotationToolbar: View {
     }
 
     private var translateOptions: some View {
-        CaptureOptionsPanel(title: "翻译") {
+        CaptureOptionsPanel(model: model, title: "翻译") {
             if let result = model.imageTranslation {
                 CaptureOptionButton(result.showsTranslation ? "显示原图" : "显示译文",
-                                    detail: result.showsTranslation ? "查看翻译前的画面" : "译文覆盖在原文位置",
+                                    detail: result.showsTranslation ? "查看翻译前的画面（按住空格可预览）" : "译文覆盖在原文位置",
                                     symbol: result.showsTranslation ? "photo" : "translate") {
                     showsTranslateOptions = false
                     model.setImageTranslationVisible(!result.showsTranslation)
@@ -214,6 +246,7 @@ struct AnnotationToolbar: View {
     }
 
     private func chooseMarkTool(_ tool: MarkTool) {
+        model.finishPendingToolbarEdits()
         if tool == .picker {
             model.tool = .picker
             styleTool = nil
@@ -255,9 +288,9 @@ struct AnnotationToolbar: View {
                     model.tool = .picker
                 } label: {
                     Image(systemName: "eyedropper")
-                        .font(.system(size: 14.5, weight: .medium))
-                        .frame(width: 26, height: 28)
-                        .foregroundStyle(.white)
+                        .font(.system(size: 13.5, weight: .medium))
+                        .frame(width: 26, height: 26)
+                        .foregroundStyle(Palette.ink)
                 }
                 .buttonStyle(ToolbarActionStyle())
                 .help("从截图取色")
@@ -289,11 +322,9 @@ struct AnnotationToolbar: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
-        .background(Palette.overlay, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 13, style: .continuous)
-            .stroke(.white.opacity(0.12), lineWidth: 0.8))
-        .shadow(color: .black.opacity(0.28), radius: 10, y: 4)
-        .preferredColorScheme(.dark)
+        .background(Palette.panel)
+        .foregroundStyle(Palette.ink)
+        .preferredColorScheme(model.appearanceMode.preferredColorScheme)
     }
 
     private func colorSwatch(_ hex: String) -> some View {
@@ -304,14 +335,10 @@ struct AnnotationToolbar: View {
         } label: {
             Circle()
                 .fill(Color(hex: normalized))
-                .frame(width: 20, height: 20)
-                .overlay(Circle().stroke(
-                    normalized == "FFFFFF" ? .black.opacity(0.18) : .white.opacity(0.14),
-                    lineWidth: 0.7
-                ))
+                .frame(width: 18, height: 18)
+                .overlay(Circle().stroke(Palette.borderStrong, lineWidth: 0.8))
                 .padding(3)
-                .overlay(Circle().stroke(selected ? Palette.overlayAccent : .clear,
-                                          lineWidth: 2))
+                .overlay(Circle().stroke(selected ? Palette.accent : .clear, lineWidth: 2))
                 .contentShape(Circle())
         }
         .buttonStyle(.plain)
@@ -329,31 +356,16 @@ struct AnnotationToolbar: View {
 
     private var fillStyleToggle: some View {
         HStack(spacing: 2) {
-            fillStyleButton("空心", filled: false)
-            fillStyleButton("实心", filled: true)
+            compactChoice("空心", selected: !model.fillShapes) {
+                model.fillShapes = false
+            }
+            compactChoice("实心", selected: model.fillShapes) {
+                model.fillShapes = true
+            }
         }
         .padding(2)
-        .background(.white.opacity(0.07),
-                    in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-    }
-
-    private func fillStyleButton(_ title: String, filled: Bool) -> some View {
-        let selected = model.fillShapes == filled
-        return Button {
-            model.fillShapes = filled
-        } label: {
-            Text(L(title))
-                .font(.system(size: 10.5, weight: .semibold))
-                .foregroundStyle(selected ? .white : .white.opacity(0.62))
-                .frame(height: 24)
-                .padding(.horizontal, 8)
-                .background(selected ? .white.opacity(0.16) : .clear,
-                            in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(L(title))
-        .accessibilityAddTraits(selected ? .isSelected : [])
+        .background(Palette.sidebar, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).stroke(Palette.line, lineWidth: 1))
     }
 
     private var lineWeightToggle: some View {
@@ -384,7 +396,10 @@ struct AnnotationToolbar: View {
             range: range,
             label: label,
             decreaseHelp: decreaseHelp,
-            increaseHelp: increaseHelp
+            increaseHelp: increaseHelp,
+            registerPendingCommit: { [model] field, commit in
+                model.setPendingToolbarEdit(commit, for: field)
+            }
         )
     }
 
@@ -398,8 +413,8 @@ struct AnnotationToolbar: View {
             }
         }
         .padding(2)
-        .background(.white.opacity(0.07),
-                    in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .background(Palette.sidebar, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).stroke(Palette.line, lineWidth: 1))
     }
 
     private var textControls: some View {
@@ -420,8 +435,8 @@ struct AnnotationToolbar: View {
                 }
             }
             .padding(2)
-            .background(.white.opacity(0.07),
-                        in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .background(Palette.sidebar, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).stroke(Palette.line, lineWidth: 1))
         }
     }
 
@@ -443,8 +458,8 @@ struct AnnotationToolbar: View {
                 }
             }
             .padding(2)
-            .background(.white.opacity(0.07),
-                        in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .background(Palette.sidebar, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).stroke(Palette.line, lineWidth: 1))
         }
     }
 
@@ -452,12 +467,18 @@ struct AnnotationToolbar: View {
                                perform: @escaping () -> Void) -> some View {
         Button(action: perform) {
             Text(L(title))
-                .font(.system(size: 10.5, weight: .semibold))
-                .foregroundStyle(selected ? .white : .white.opacity(0.62))
+                .font(.system(size: 10.5, weight: selected ? .semibold : .medium))
+                .foregroundStyle(selected ? Palette.ink : Palette.secondaryInk)
                 .frame(height: 24)
                 .padding(.horizontal, 7)
-                .background(selected ? .white.opacity(0.16) : .clear,
-                            in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .background(selected ? Palette.segActiveBg : .clear,
+                            in: RoundedRectangle(cornerRadius: 5.5, style: .continuous))
+                .overlay {
+                    if selected {
+                        RoundedRectangle(cornerRadius: 5.5, style: .continuous)
+                            .stroke(Palette.line, lineWidth: 1)
+                    }
+                }
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -467,8 +488,8 @@ struct AnnotationToolbar: View {
 
     private var colorDivider: some View {
         Rectangle()
-            .fill(.white.opacity(0.14))
-            .frame(width: 1, height: 20)
+            .fill(Palette.divider)
+            .frame(width: 1, height: 18)
             .padding(.horizontal, 2)
     }
 
@@ -481,19 +502,14 @@ struct AnnotationToolbar: View {
         }
     }
 
-    /// Hover label drawn above the bar. The AppKit tooltip path (`help`) was
-    /// unreliable inside the full-screen selection overlay, so the title is
-    /// rendered by SwiftUI instead.
     @ViewBuilder private var hoverChip: some View {
         if let message = model.imageTranslationFeedback,
            let frame = hoverFrames["翻译"] ?? hoverFrames["取消翻译"] {
-            // 原图翻译 results without a window to show them in, such as
-            // "no text found", appear over the translate button.
             GeometryReader { proxy in
                 chip(message)
                     .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { feedbackWidth = $0 }
                     .position(x: min(max(feedbackWidth / 2 + 4, frame.midX), proxy.size.width - feedbackWidth / 2 - 4),
-                              y: frame.minY - 22)
+                              y: frame.minY - 18)
                     .allowsHitTesting(false)
                     .transition(.opacity.combined(with: .scale(scale: 0.94, anchor: .bottom)))
             }
@@ -501,7 +517,7 @@ struct AnnotationToolbar: View {
             GeometryReader { proxy in
                 chip(L(hoveredTitle))
                     .position(x: min(max(28, frame.midX), proxy.size.width - 28),
-                              y: frame.minY - 22)
+                              y: frame.minY - 18)
                     .allowsHitTesting(false)
                     .transition(.opacity.combined(with: .scale(scale: 0.94, anchor: .bottom)))
             }
@@ -511,39 +527,18 @@ struct AnnotationToolbar: View {
     private func chip(_ text: String) -> some View {
         Text(text)
             .font(.system(size: 10.5, weight: .medium))
-            .foregroundStyle(.white)
+            .foregroundStyle(Palette.ink)
             .lineLimit(1)
             .fixedSize()
             .padding(.horizontal, 8)
             .padding(.vertical, 4)
-            .background(Palette.overlay.opacity(0.97), in: Capsule())
-            .overlay(Capsule().stroke(.white.opacity(0.14), lineWidth: 1))
-            .shadow(color: .black.opacity(0.24), radius: 6, y: 2)
-    }
-
-    private func toolbarCluster<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
-        HStack(spacing: 1) { content() }
-            .padding(.horizontal, 5)
-            .padding(.vertical, 4)
-            .background(
-                LinearGradient(colors: [Palette.overlayRaised.opacity(0.98),
-                                        Palette.overlay.opacity(0.98)],
-                               startPoint: .top, endPoint: .bottom),
-                in: RoundedRectangle(cornerRadius: 14, style: .continuous)
-            )
-            .overlay(alignment: .top) {
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .stroke(LinearGradient(colors: [.white.opacity(0.16), .clear],
-                                           startPoint: .top, endPoint: .bottom), lineWidth: 0.8)
-            }
-            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .stroke(.white.opacity(0.12), lineWidth: 0.8))
-            .shadow(color: .black.opacity(0.24), radius: 8, y: 4)
+            .background { PorcelainBarBackground(cornerRadius: 6, shadowRadius: 6, shadowY: 2) }
     }
 
     private var clusterDivider: some View {
-        Rectangle().fill(.white.opacity(0.14))
-            .frame(width: 1, height: 17)
+        Rectangle()
+            .fill(Palette.divider)
+            .frame(width: 1, height: 18)
             .padding(.horizontal, 3)
     }
 
@@ -552,10 +547,10 @@ struct AnnotationToolbar: View {
     }
 
     private var moreToolsPanel: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 8) {
             Text("更多功能")
                 .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(.white)
+                .foregroundStyle(Palette.ink)
 
             moreToolRow(.highlighter)
             moreToolRow(.redact)
@@ -570,12 +565,13 @@ struct AnnotationToolbar: View {
                     .tint(Palette.accent)
             }
             .font(.system(size: 12, weight: .medium))
-            .foregroundStyle(.white)
+            .foregroundStyle(Palette.ink)
             .padding(.horizontal, 10)
-            .frame(height: 38)
-            .background(.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 8))
+            .frame(height: 36)
+            .background(Palette.controlBg, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(Palette.line, lineWidth: 1))
 
-            Divider().overlay(.white.opacity(0.16))
+            Rectangle().fill(Palette.divider).frame(height: 1)
 
             HStack(spacing: 7) {
                 Label("缩放", systemImage: "magnifyingglass")
@@ -583,7 +579,8 @@ struct AnnotationToolbar: View {
                 Spacer(minLength: 0)
                 Button { model.resetViewport() } label: {
                     Text("\(Int((model.zoomFactor * 100).rounded()))%")
-                        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(Palette.secondaryInk)
                         .frame(minWidth: 42)
                 }
                 .buttonStyle(.plain)
@@ -597,35 +594,40 @@ struct AnnotationToolbar: View {
                 }
                 .disabled(model.zoomFactor >= 8)
             }
-            .foregroundStyle(.white)
+            .foregroundStyle(Palette.ink)
         }
         .padding(13)
-        .frame(width: 286)
-        .background(Palette.overlay)
-        .preferredColorScheme(.dark)
+        .frame(width: 280)
+        .background(Palette.panel)
+        .preferredColorScheme(model.appearanceMode.preferredColorScheme)
     }
 
     private func moreToolRow(_ tool: MarkTool) -> some View {
-        Button {
+        let active = model.tool == tool
+        return Button {
             model.tool = tool
             showsMoreTools = false
         } label: {
             HStack(spacing: 10) {
                 Image(systemName: tool.symbol)
+                    .foregroundStyle(active ? Palette.accent : Palette.secondaryInk)
                     .frame(width: 20)
                 Text(tool.title)
                 Spacer(minLength: 0)
-                if model.tool == tool {
+                if active {
                     Image(systemName: "checkmark")
                         .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(Palette.accent)
                 }
             }
             .font(.system(size: 12, weight: .medium))
-            .foregroundStyle(.white)
+            .foregroundStyle(Palette.ink)
             .padding(.horizontal, 10)
-            .frame(height: 38)
-            .background(model.tool == tool ? Color.white.opacity(0.16) : Color.white.opacity(0.07),
-                        in: RoundedRectangle(cornerRadius: 8))
+            .frame(height: 36)
+            .background(active ? Palette.accentSoft : Palette.controlBg,
+                        in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .stroke(active ? Palette.accent.opacity(0.35) : Palette.line, lineWidth: 1))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -637,8 +639,9 @@ struct AnnotationToolbar: View {
         Button(action: perform) {
             Image(systemName: symbol)
                 .font(.system(size: 10, weight: .bold))
-                .frame(width: 27, height: 27)
-                .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
+                .frame(width: 26, height: 26)
+                .background(Palette.controlBg, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).stroke(Palette.line, lineWidth: 1))
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -646,47 +649,67 @@ struct AnnotationToolbar: View {
         .accessibilityLabel(L(help))
     }
 
-    private func icon(_ symbol: String, selected: Bool = false) -> some View {
-        ZStack {
-            if selected {
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(Palette.accent)
-                    .frame(width: 25, height: 25)
-                    .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .stroke(.white.opacity(0.18), lineWidth: 0.7))
-            }
+    private func icon(_ symbol: String, selected: Bool = false, showsChevron: Bool = false) -> some View {
+        let chevron = showsChevron && showsChevrons
+        return HStack(spacing: 1.5) {
             Image(systemName: symbol)
-                .font(.system(size: 15.5, weight: .medium))
-                .frame(width: 28, height: 30)
+                .font(.system(size: 14, weight: selected ? .semibold : .medium))
+            if chevron {
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 6.5, weight: .bold))
+                    .foregroundStyle(selected ? Palette.accent : Palette.muted)
+            }
         }
-        .foregroundStyle(.white)
-        .contentShape(RoundedRectangle(cornerRadius: 6))
+        .foregroundStyle(selected ? Palette.accent : Palette.ink)
+        .padding(.horizontal, chevron ? 5.5 : 0)
+        .frame(minWidth: 28, minHeight: 28)
+        .background {
+            if selected {
+                RoundedRectangle(cornerRadius: 6.5, style: .continuous)
+                    .fill(Palette.accentSoft)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6.5, style: .continuous)
+                            .stroke(Palette.accent.opacity(0.34), lineWidth: 1)
+                    )
+            }
+        }
+        .contentShape(RoundedRectangle(cornerRadius: 6.5, style: .continuous))
     }
 
     private func action(_ title: String, text: String, selected: Bool = false,
-                        perform: @escaping () -> Void) -> some View {
-        toolbarButton(title, perform: perform) {
-            ZStack {
-                if selected {
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(Palette.accent)
-                        .frame(width: 25, height: 25)
-                        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .stroke(.white.opacity(0.18), lineWidth: 0.7))
-                }
+                        showsChevron: Bool = false, perform: @escaping () -> Void) -> some View {
+        let chevron = showsChevron && showsChevrons
+        return toolbarButton(title, perform: perform) {
+            HStack(spacing: 1.5) {
                 Text(text)
-                    .font(.system(size: 15.5, weight: .semibold, design: .rounded))
-                    .frame(width: 28, height: 30)
+                    .font(.system(size: 14.5, weight: .semibold, design: .rounded))
+                if chevron {
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 6.5, weight: .bold))
+                        .foregroundStyle(selected ? Palette.accent : Palette.muted)
+                }
             }
-            .foregroundStyle(.white)
-            .contentShape(RoundedRectangle(cornerRadius: 6))
+            .foregroundStyle(selected ? Palette.accent : Palette.ink)
+            .padding(.horizontal, chevron ? 5.5 : 0)
+            .frame(minWidth: 28, minHeight: 28)
+            .background {
+                if selected {
+                    RoundedRectangle(cornerRadius: 6.5, style: .continuous)
+                        .fill(Palette.accentSoft)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6.5, style: .continuous)
+                                .stroke(Palette.accent.opacity(0.34), lineWidth: 1)
+                        )
+                }
+            }
+            .contentShape(RoundedRectangle(cornerRadius: 6.5, style: .continuous))
         }
     }
 
     private func action(_ title: String, symbol: String, selected: Bool = false,
-                        perform: @escaping () -> Void) -> some View {
+                        showsChevron: Bool = false, perform: @escaping () -> Void) -> some View {
         toolbarButton(title, perform: perform) {
-            icon(symbol, selected: selected)
+            icon(symbol, selected: selected, showsChevron: showsChevron)
         }
     }
 
@@ -697,8 +720,6 @@ struct AnnotationToolbar: View {
             .help(L(title))
             .accessibilityLabel(L(title))
             .onHover { hoveredTitle = $0 ? title : nil }
-            // The title is part of the value, so a button whose title changes
-            // (翻译 / 取消翻译) also records its frame under the new title.
             .onGeometryChange(for: TitledFrame.self) {
                 TitledFrame(title: title, frame: $0.frame(in: .named("annotationToolbar")))
             } action: { hoverFrames[$0.title] = $0.frame }
@@ -707,29 +728,108 @@ struct AnnotationToolbar: View {
             }
     }
 
-    private func completionAction(_ title: String, symbol: String, prominent: Bool,
-                                  perform: @escaping () -> Void) -> some View {
+    private func cancelButton(_ title: String, perform: @escaping () -> Void) -> some View {
         Button(action: perform) {
-            Image(systemName: symbol)
-                .font(.system(size: prominent ? 13 : 15, weight: .bold))
-                .foregroundStyle(prominent ? Color.white : Color.white.opacity(0.82))
-                .frame(width: 28, height: 30)
-                .background(
-                    Circle().fill(prominent ? Palette.accent : Color.clear)
-                )
-                .overlay(
-                    Circle().stroke(prominent ? Color.white.opacity(0.22) : Color.clear,
-                                    lineWidth: 0.8)
-                )
-                .contentShape(Circle())
+            Image(systemName: "xmark")
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundStyle(Palette.secondaryInk)
+                .frame(width: 28, height: 28)
+                .contentShape(RoundedRectangle(cornerRadius: 6.5, style: .continuous))
         }
         .buttonStyle(ToolbarActionStyle())
         .help(L(title))
         .accessibilityLabel(L(title))
     }
+
+    private func copyConfirmButton(perform: @escaping () -> Void) -> some View {
+        Button(action: perform) {
+            HStack(spacing: 4) {
+                Image(systemName: "checkmark")
+                    .font(.system(size: 11, weight: .bold))
+                Text("复制")
+                    .font(.system(size: 12, weight: .semibold))
+            }
+            .foregroundStyle(.white)
+            .padding(.horizontal, 11)
+            .frame(height: 28)
+            .background(
+                LinearGradient(
+                    colors: [Palette.accentTop, Palette.accentDeep],
+                    startPoint: .top,
+                    endPoint: .bottom
+                ),
+                in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .stroke(Color.white.opacity(0.18), lineWidth: 0.75)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .padding(.leading, 2)
+        .help(L("复制到剪贴板并完成"))
+        .accessibilityLabel(L("复制到剪贴板并完成"))
+    }
 }
 
-/// A toolbar button's frame together with the title it was recorded for.
+/// 2x3 six-dot drag grip matching MSnip's floating toolbar handle.
+private struct ToolbarDragGrip: View {
+    let onDrag: (CGPoint, NSEvent.Phase) -> Void
+
+    var body: some View {
+        VStack(spacing: 3) {
+            ForEach(0..<3, id: \.self) { _ in
+                HStack(spacing: 3) {
+                    Circle().fill(Palette.muted.opacity(0.65)).frame(width: 2.5, height: 2.5)
+                    Circle().fill(Palette.muted.opacity(0.65)).frame(width: 2.5, height: 2.5)
+                }
+            }
+        }
+        .frame(width: 14, height: 28)
+        .overlay { ToolbarDragCaptureView(onDrag: onDrag) }
+        .accessibilityHidden(true)
+    }
+}
+
+private struct ToolbarDragCaptureView: NSViewRepresentable {
+    let onDrag: (CGPoint, NSEvent.Phase) -> Void
+
+    func makeNSView(context: Context) -> ToolbarDragNSView {
+        let view = ToolbarDragNSView()
+        view.onDrag = onDrag
+        return view
+    }
+
+    func updateNSView(_ nsView: ToolbarDragNSView, context: Context) {
+        nsView.onDrag = onDrag
+    }
+}
+
+final class ToolbarDragNSView: NSView {
+    var onDrag: ((CGPoint, NSEvent.Phase) -> Void)?
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func mouseDown(with event: NSEvent) {
+        NSCursor.closedHand.set()
+        onDrag?(event.locationInWindow, .began)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        onDrag?(event.locationInWindow, .changed)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        onDrag?(event.locationInWindow, .ended)
+        window?.invalidateCursorRects(for: self)
+    }
+
+    override func resetCursorRects() {
+        addCursorRect(bounds, cursor: .openHand)
+    }
+}
+
 private struct TitledFrame: Equatable {
     let title: String
     let frame: CGRect
@@ -741,7 +841,12 @@ private struct PointSizeControl: View {
     let label: String
     let decreaseHelp: String
     let increaseHelp: String
+    /// Tells the model how to commit the value being typed (nil once it is
+    /// committed or cancelled), so a click on the canvas can apply it to the
+    /// selected mark before that click changes the selection.
+    var registerPendingCommit: (UUID, (() -> Void)?) -> Void = { _, _ in }
 
+    @StoredState private var fieldID = UUID()
     @StoredState private var draft = ""
     @StoredState private var hovering = false
     /// The value is plain text until clicked. A text field shown up front
@@ -767,10 +872,10 @@ private struct PointSizeControl: View {
                 if isEditingValue {
                     TextField("", text: $draft)
                         .font(.system(size: 10.5, weight: .semibold, design: .rounded))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(Palette.ink)
                         .multilineTextAlignment(.trailing)
                         .textFieldStyle(.plain)
-                        .tint(.white)
+                        .tint(Palette.accent)
                         .frame(width: 23, height: 24)
                         .focused($editing)
                         .onAppear { DispatchQueue.main.async { editing = true } }
@@ -780,13 +885,14 @@ private struct PointSizeControl: View {
                             if !focused { endEditing(commitDraft: true) }
                         }
                         // Closing the popover (for example by clicking the
-                        // canvas) keeps what was typed.
-                        .onDisappear { commit() }
+                        // canvas) keeps what was typed. A value that was
+                        // already committed or cancelled is not applied again.
+                        .onDisappear { endEditing(commitDraft: true) }
                         .accessibilityLabel(L(label))
                 } else {
                     Text(formatted(points))
                         .font(.system(size: 10.5, weight: .semibold, design: .rounded))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(Palette.ink)
                         .monospacedDigit()
                         .frame(width: 23, height: 24, alignment: .trailing)
                         .accessibilityLabel(L(label))
@@ -797,28 +903,25 @@ private struct PointSizeControl: View {
 
                 Text("pt")
                     .font(.system(size: 9, weight: .medium, design: .rounded))
-                    .foregroundStyle(.white.opacity(0.72))
+                    .foregroundStyle(Palette.muted)
                     .accessibilityHidden(true)
 
                 Image(systemName: "pencil")
                     .font(.system(size: 7.5, weight: .semibold))
-                    .foregroundStyle(.white.opacity(isEditingValue ? 0.95 : 0.54))
+                    .foregroundStyle(isEditingValue ? Palette.accent : Palette.muted)
                     .frame(width: 8)
                     .accessibilityHidden(true)
             }
             .padding(.horizontal, 4)
             .frame(width: 58, height: 24)
-            .background(.white.opacity(isEditingValue ? 0.14 : (hovering ? 0.11 : 0.08)),
+            .background(isEditingValue ? Palette.accentSoft : (hovering ? Palette.controlHover : Palette.inputBg),
                         in: RoundedRectangle(cornerRadius: 6, style: .continuous))
             .overlay {
                 RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .stroke(isEditingValue ? Palette.overlayAccent.opacity(0.9) :
-                                .white.opacity(hovering ? 0.22 : 0.08),
-                            lineWidth: 0.8)
+                    .stroke(isEditingValue ? Palette.accent : (hovering ? Palette.borderStrong : Palette.line),
+                            lineWidth: isEditingValue ? 1.2 : 1)
             }
             .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-            // The whole box starts editing; while editing, clicks belong to
-            // the text field so the caret can be placed.
             .gesture(TapGesture().onEnded { beginEditing() },
                      including: isEditingValue ? .subviews : .all)
             .onHover { hovering = $0 }
@@ -832,8 +935,8 @@ private struct PointSizeControl: View {
             )
         }
         .padding(2)
-        .background(.white.opacity(0.07),
-                    in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .background(Palette.sidebar, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).stroke(Palette.line, lineWidth: 1))
     }
 
     private func stepperButton(symbol: String, help: String,
@@ -844,7 +947,7 @@ private struct PointSizeControl: View {
         } label: {
             Image(systemName: symbol)
                 .font(.system(size: 9.5, weight: .bold))
-                .foregroundStyle(.white.opacity(enabled ? 1 : 0.3))
+                .foregroundStyle(Palette.ink.opacity(enabled ? 0.9 : 0.3))
                 .frame(width: 24, height: 24)
                 .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
         }
@@ -858,10 +961,12 @@ private struct PointSizeControl: View {
         guard !isEditingValue else { return }
         draft = formatted(points)
         isEditingValue = true
+        registerPendingCommit(fieldID) { endEditing(commitDraft: true) }
     }
 
     private func endEditing(commitDraft: Bool) {
         guard isEditingValue else { return }
+        registerPendingCommit(fieldID, nil)
         if commitDraft { commit() } else { draft = formatted(points) }
         isEditingValue = false
         editing = false
@@ -882,19 +987,24 @@ private struct PointSizeControl: View {
 }
 
 private struct CaptureOptionsPanel<Content: View>: View {
+    @ObservedObject var model: AppModel
     let title: String
     @ViewBuilder let content: Content
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text(L(title)).font(.system(size: 12, weight: .semibold)).foregroundStyle(.white)
+        VStack(alignment: .leading, spacing: 8) {
+            Text(L(title))
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(Palette.secondaryInk)
+                .padding(.leading, 2)
             content
         }
-        .padding(14).frame(width: 284)
-        .background(Palette.overlay)
-        .presentationBackground(Palette.overlay)
-        .tint(.white).environment(\.colorScheme, .dark)
-        .preferredColorScheme(.dark)
+        .padding(12)
+        .frame(width: 280)
+        .background(Palette.panel)
+        .foregroundStyle(Palette.ink)
+        .tint(Palette.accent)
+        .preferredColorScheme(model.appearanceMode.preferredColorScheme)
     }
 }
 
@@ -913,17 +1023,21 @@ private struct CaptureOptionButton: View {
 
     var body: some View {
         Button(action: perform) {
-            HStack(spacing: 12) {
-                Image(systemName: symbol).font(.system(size: 18, weight: .medium)).frame(width: 24)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(L(title)).font(.system(size: 13, weight: .medium))
-                    Text(L(detail)).font(.system(size: 11)).foregroundStyle(Palette.overlayMuted)
+            HStack(spacing: 11) {
+                Image(systemName: symbol)
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(Palette.accent)
+                    .frame(width: 28, height: 28)
+                    .background(Palette.accentSoft, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(L(title)).font(.system(size: 12.5, weight: .semibold)).foregroundStyle(Palette.ink)
+                    Text(L(detail)).font(.system(size: 11)).foregroundStyle(Palette.muted)
                 }
                 Spacer(minLength: 0)
             }
-            .foregroundStyle(.white).padding(11)
+            .padding(10)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .contentShape(RoundedRectangle(cornerRadius: 8))
+            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         }
         .buttonStyle(CaptureOptionStyle())
         .accessibilityLabel(L(title)).accessibilityValue(L(detail))
@@ -935,10 +1049,11 @@ private struct CaptureOptionStyle: ButtonStyle {
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .background(configuration.isPressed ? Palette.overlayAccent.opacity(0.24) :
-                            (hovered ? Palette.overlayAccent.opacity(0.14) : Palette.overlayRaised.opacity(0.52)),
-                        in: RoundedRectangle(cornerRadius: 8))
-            .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.white.opacity(hovered ? 0.26 : 0.1)))
+            .background(configuration.isPressed ? Palette.accentSoft :
+                            (hovered ? Palette.controlHover : Palette.controlBg),
+                        in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .stroke(hovered ? Palette.accent.opacity(0.32) : Palette.line, lineWidth: 1))
             .onHover { hovered = $0 }
     }
 }
@@ -949,11 +1064,11 @@ private struct ToolbarActionStyle: ButtonStyle {
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .background(configuration.isPressed ? Color.white.opacity(0.18) :
-                            (hovered ? Color.white.opacity(0.10) : .clear),
-                        in: RoundedRectangle(cornerRadius: 6))
-            .opacity(enabled ? 1 : 0.32)
-            .animation(.easeOut(duration: 0.12), value: hovered)
+            .background(configuration.isPressed ? Palette.line :
+                            (hovered ? Palette.controlHover : .clear),
+                        in: RoundedRectangle(cornerRadius: 6.5, style: .continuous))
+            .opacity(enabled ? 1 : 0.34)
+            .animation(.easeOut(duration: 0.1), value: hovered)
             .onHover { hovered = $0 }
     }
 }

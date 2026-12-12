@@ -10,6 +10,9 @@ struct ConfigurationImport {
     let provider: TranslationProvider
     let aiAPI: AITranslationAPI
     let namingStyle: VariableNamingStyle
+    /// Absent from the backup when the export predates custom quick actions.
+    let customActions: [CustomQuickAction]?
+    let customVariables: [CustomQuickActionVariable]?
     let coverage: FinderCoverage
     let menuDepth: FinderMenuDepth
     let favoriteFolders: [FinderFavorite]?
@@ -28,6 +31,21 @@ struct ConfigurationImport {
         provider = try value(TranslationProvider(rawValue: settings.translation.provider), "翻译引擎")
         aiAPI = try value(AITranslationAPI(rawValue: settings.translation.aiAPI), "AI 接口")
         namingStyle = try value(VariableNamingStyle(rawValue: settings.quickInput.variableNamingStyle), "默认变量格式")
+        let importedActions = settings.quickInput.customActions ?? []
+        guard importedActions.count <= 200,
+              importedActions.allSatisfy({ $0.isValid &&
+                  $0.normalizedTitle.count <= 60 &&
+                  $0.normalizedKeyword.count <= 40 &&
+                  $0.template.count <= QuickActionTemplate.maximumLength }) else {
+            throw ConfigurationFileError.invalidValue("自定义快捷操作")
+        }
+        customActions = settings.quickInput.customActions == nil ? nil : importedActions
+        let importedVariables = settings.quickInput.customVariables ?? []
+        guard importedVariables.count <= 200,
+              importedVariables.allSatisfy({ $0.isValid && $0.normalizedName.count <= 24 }) else {
+            throw ConfigurationFileError.invalidValue("自定义变量")
+        }
+        customVariables = settings.quickInput.customVariables == nil ? nil : importedVariables
         coverage = try value(FinderCoverage(rawValue: settings.finderActions.coverage), "操作范围")
         menuDepth = try value(FinderMenuDepth(rawValue: settings.finderActions.menuDepth), "菜单层级")
         guard ClipboardHistory.retentionOptions.contains(settings.clipboard.retentionDays) else {
@@ -127,6 +145,8 @@ struct ConfigurationImport {
             model.restoreTranslationLanguageDefaults(source: settings.translation.sourceLanguage,
                                                      target: settings.translation.targetLanguage)
             model.variableNamingStyle = namingStyle
+            if let customActions { model.customQuickActions = customActions }
+            if let customVariables { model.customQuickActionVariables = customVariables }
             model.captureHotkey = settings.shortcuts.capture
             model.translateHotkey = settings.shortcuts.translate
             model.clipboardHotkey = settings.shortcuts.clipboard

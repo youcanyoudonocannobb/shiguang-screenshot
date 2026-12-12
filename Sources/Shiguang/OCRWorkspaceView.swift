@@ -15,65 +15,82 @@ struct OCRWorkspaceView: View {
         }
     }
 
+    private var resultLineCount: Int {
+        guard !resultText.isEmpty else { return 0 }
+        return resultText.components(separatedBy: .newlines).count
+    }
+
+    private var modeOptions: [MSnipSegmentOption<OCRMode>] {
+        OCRMode.allCases.map { item in
+            let key: String
+            switch item {
+            case .text: key = "文字识别"
+            case .table: key = "表格识别"
+            case .formula: key = "公式识别"
+            }
+            return MSnipSegmentOption(id: item, title: key, symbol: item.symbol)
+        }
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             header
             Rectangle().fill(Palette.line).frame(height: 1)
-            HStack(spacing: 0) {
+            HStack(spacing: 10) {
                 imagePanel
-                Rectangle().fill(Palette.line).frame(width: 1)
                 resultPanel
             }
+            .padding(12)
             .frame(maxHeight: .infinity)
             Rectangle().fill(Palette.line).frame(height: 1)
             footer
         }
+        .ignoresSafeArea(.container, edges: .top)
         .background(Palette.background)
         .foregroundStyle(Palette.ink)
         .tint(Palette.accent)
-        .preferredColorScheme(.light)
+        .preferredColorScheme(model.appearanceMode.preferredColorScheme)
     }
 
     private var header: some View {
         HStack(spacing: 10) {
-            Image(nsImage: NSApp.applicationIconImage)
-                .resizable().scaledToFit().frame(width: 26, height: 26)
-                .accessibilityHidden(true)
-            Text("OCR 文字识别")
-                .font(.system(size: 15, weight: .semibold))
-            Spacer(minLength: 12)
-            modePicker
-        }
-        .padding(.horizontal, 18)
-        .frame(height: 52)
-        .background(Palette.panel)
-    }
-
-    private var modePicker: some View {
-        HStack(spacing: 6) {
-            ForEach(OCRMode.allCases) { item in
-                Button {
-                    model.switchOCRMode(item)
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: item.symbol).font(.system(size: 11, weight: .semibold))
-                        Text(item.title).font(.system(size: 12, weight: .medium))
+            HStack(spacing: 8) {
+                Text("OCR 文字识别")
+                    .font(.system(size: 14.5, weight: .bold))
+                    .foregroundStyle(Palette.ink)
+                if let exportHint {
+                    Text(LocalizedStringKey(exportHint))
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Palette.success)
+                        .padding(.horizontal, 7)
+                        .frame(height: 20)
+                        .background(Palette.emeraldSoft, in: Capsule())
+                } else if model.isBusy {
+                    HStack(spacing: 5) {
+                        ProgressView().controlSize(.mini)
+                        Text(model.activity ?? L("处理中…"))
+                            .font(.system(size: 11))
+                            .foregroundStyle(Palette.secondaryInk)
                     }
-                    .foregroundStyle(mode == item ? Color.white : Palette.ink)
-                    .padding(.horizontal, 13)
-                    .frame(height: 30)
-                    .background(mode == item ? Palette.accent : Color.clear,
-                                in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
-                .disabled(model.isBusy && mode != item)
-                .accessibilityLabel(item.title)
             }
+            .padding(.leading, 86)
+
+            Spacer(minLength: 12)
+
+            MSnipSegmentedControl(
+                options: modeOptions,
+                selection: Binding(get: { mode }, set: { model.switchOCRMode($0) }),
+                compact: true
+            )
+            .disabled(model.isBusy)
+
+            MSnipThemeToggleButton(model: model)
         }
-        .padding(3)
-        .background(Palette.background, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 10).stroke(Palette.line))
+        .padding(.trailing, 18)
+        .frame(height: 50)
+        .background(Palette.barBg)
+        .alignWindowTrafficLights(headerHeight: 50, leadingInset: 18)
     }
 
     private var imagePanel: some View {
@@ -81,14 +98,18 @@ struct OCRWorkspaceView: View {
             HStack(spacing: 8) {
                 Text("截图").font(.system(size: 12, weight: .semibold))
                 if let image = model.image {
-                    Text("\(Int(image.size.width)) × \(Int(image.size.height))")
-                        .font(.system(size: 10)).foregroundStyle(Palette.muted)
+                    Text(verbatim: "\(Int(image.size.width)) × \(Int(image.size.height))")
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundStyle(Palette.muted)
                 }
                 Spacer()
                 Button("选择图片") { model.importImage() }
                     .buttonStyle(OCRChipButtonStyle())
             }
-            .padding(.horizontal, 16).frame(height: 40)
+            .padding(.horizontal, 14)
+            .frame(height: 40)
+
+            Rectangle().fill(Palette.divider).frame(height: 1)
 
             if let image = model.image {
                 ScrollView([.horizontal, .vertical]) {
@@ -97,7 +118,7 @@ struct OCRWorkspaceView: View {
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .padding(14)
                 }
-                .background(Palette.sage.opacity(0.5))
+                .background(Palette.inputBg)
             } else {
                 VStack(spacing: 10) {
                     Image(systemName: "photo").font(.system(size: 26, weight: .light))
@@ -105,26 +126,34 @@ struct OCRWorkspaceView: View {
                     Text("截图后可在这里查看原图").font(.system(size: 12)).foregroundStyle(Palette.muted)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(Palette.sage.opacity(0.5))
+                .background(Palette.inputBg)
             }
         }
         .frame(minWidth: 260, idealWidth: 380, maxWidth: .infinity)
+        .background(Palette.panel)
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(Palette.line, lineWidth: 1))
     }
 
     private var resultPanel: some View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
                 Text(mode.title).font(.system(size: 12, weight: .semibold))
-                if model.isBusy {
-                    ProgressView().controlSize(.mini)
-                    Text(model.activity ?? "处理中…").font(.system(size: 10)).foregroundStyle(Palette.muted)
-                }
                 Spacer()
-                if !resultText.isEmpty {
-                    Text("\(resultText.count) 字符").font(.system(size: 10)).foregroundStyle(Palette.muted)
+                if mode == .text {
+                    Button {
+                        model.mergeSourceLineBreaks()
+                    } label: {
+                        Label("合并断行", systemImage: "text.alignleft")
+                    }
+                    .buttonStyle(OCRChipButtonStyle())
+                    .disabled(model.sourceText.isEmpty || model.isBusy)
                 }
             }
-            .padding(.horizontal, 16).frame(height: 40)
+            .padding(.horizontal, 14)
+            .frame(height: 40)
+
+            Rectangle().fill(Palette.divider).frame(height: 1)
 
             switch mode {
             case .text:
@@ -136,22 +165,20 @@ struct OCRWorkspaceView: View {
             }
         }
         .frame(minWidth: 300, maxWidth: .infinity)
+        .background(Palette.panel)
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(Palette.line, lineWidth: 1))
     }
 
     private var textResult: some View {
-        ZStack(alignment: .topLeading) {
-            if model.sourceText.isEmpty {
-                Text(model.isRecognizing ? "正在识别文字…" : "识别结果会显示在这里")
-                    .foregroundStyle(Palette.muted).font(.system(size: 13))
-                    .padding(.horizontal, 18).padding(.vertical, 14)
-                    .allowsHitTesting(false)
-            }
-            TextEditor(text: Binding(get: { model.sourceText }, set: { model.sourceEdited($0) }))
-                .font(.system(size: 13)).lineSpacing(5)
-                .scrollContentBackground(.hidden)
-                .padding(.horizontal, 12).padding(.vertical, 8)
-                .accessibilityLabel("识别文字")
-        }
+        PlaceholderTextEditor(
+            text: Binding(get: { model.sourceText }, set: { model.sourceEdited($0) }),
+            placeholder: L(model.isRecognizing ? "正在识别文字…" : "识别结果会显示在这里"),
+            font: .systemFont(ofSize: 13),
+            lineSpacing: 5,
+            accessibilityLabel: "识别文字"
+        )
+        .padding(.horizontal, 12).padding(.vertical, 8)
     }
 
     @ViewBuilder private var tableResult: some View {
@@ -207,47 +234,82 @@ struct OCRWorkspaceView: View {
 
     private var footer: some View {
         HStack(spacing: 10) {
-            Button { model.importImage() } label: { Label("选择图片", systemImage: "photo") }
-            Button { model.clearDocument() } label: { Label("清空", systemImage: "xmark") }
-                .disabled(model.image == nil)
-            Spacer(minLength: 8)
-            if let exportHint {
-                Text(exportHint).font(.system(size: 10)).foregroundStyle(Palette.success)
-            }
-            switch mode {
-            case .text:
-                Button { model.copyText(model.sourceText, closeAfterCopy: true) } label: {
-                    Label("复制文字", systemImage: "doc.on.doc")
-                }
-                .disabled(model.sourceText.isEmpty)
-            case .table:
-                Button { model.copyText(model.ocrTable?.markdown ?? "", closeAfterCopy: true) } label: {
-                    Label("复制 Markdown", systemImage: "doc.on.doc")
-                }
-                .disabled(model.ocrTable?.isEmpty != false)
-                Button { model.copyText(model.ocrTable?.tsv ?? "", closeAfterCopy: true) } label: {
-                    Label("复制表格", systemImage: "tablecells")
-                }
-                .disabled(model.ocrTable?.isEmpty != false)
-                Button { exportCSV() } label: {
-                    Label("导出 CSV", systemImage: "square.and.arrow.down")
-                }
-                .disabled(model.ocrTable?.isEmpty != false)
-            case .formula:
-                Button { model.copyText(model.ocrFormula, closeAfterCopy: true) } label: {
-                    Label("复制 LaTeX", systemImage: "doc.on.doc")
-                }
-                .disabled(model.ocrFormula.isEmpty)
+            if !resultText.isEmpty {
+                Text("\(resultLineCount) \(L("行")) · \(resultText.count) \(L("字符"))")
+                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                    .foregroundStyle(Palette.muted)
             }
             Button { model.recognizeCurrentMode() } label: {
                 Label("重新识别", systemImage: "arrow.clockwise")
             }
+            .buttonStyle(QuietButton())
             .disabled(model.image == nil || model.isBusy)
+
+            Button { model.clearDocument() } label: { Label("清空", systemImage: "xmark") }
+                .buttonStyle(QuietButton())
+                .disabled(model.image == nil)
+
+            Spacer(minLength: 8)
+
+            if model.image != nil {
+                Button {
+                    model.requestPin()
+                } label: {
+                    Label("贴原图到桌面", systemImage: "pin")
+                }
+                .buttonStyle(QuietButton())
+                .disabled(model.isBusy)
+            }
+
+            switch mode {
+            case .text:
+                Button { model.copyText(model.sourceText, closeAfterCopy: true) } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "doc.on.doc")
+                        Text("复制文字")
+                        Text("⌘↩").font(.system(size: 10)).opacity(0.75)
+                    }
+                }
+                .buttonStyle(AccentButton())
+                .disabled(model.sourceText.isEmpty)
+                .keyboardShortcut(.return, modifiers: .command)
+            case .table:
+                Button { exportCSV() } label: {
+                    Label("导出 CSV", systemImage: "square.and.arrow.down")
+                }
+                .buttonStyle(QuietButton())
+                .disabled(model.ocrTable?.isEmpty != false)
+                Button { model.copyText(model.ocrTable?.tsv ?? "", closeAfterCopy: true) } label: {
+                    Label("复制表格", systemImage: "tablecells")
+                }
+                .buttonStyle(QuietButton())
+                .disabled(model.ocrTable?.isEmpty != false)
+                Button { model.copyText(model.ocrTable?.markdown ?? "", closeAfterCopy: true) } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "doc.on.doc")
+                        Text("复制 Markdown")
+                        Text("⌘↩").font(.system(size: 10)).opacity(0.75)
+                    }
+                }
+                .buttonStyle(AccentButton())
+                .disabled(model.ocrTable?.isEmpty != false)
+                .keyboardShortcut(.return, modifiers: .command)
+            case .formula:
+                Button { model.copyText(model.ocrFormula, closeAfterCopy: true) } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "doc.on.doc")
+                        Text("复制 LaTeX")
+                        Text("⌘↩").font(.system(size: 10)).opacity(0.75)
+                    }
+                }
+                .buttonStyle(AccentButton())
+                .disabled(model.ocrFormula.isEmpty)
+                .keyboardShortcut(.return, modifiers: .command)
+            }
         }
-        .buttonStyle(OCRChipButtonStyle())
         .padding(.horizontal, 16)
-        .frame(height: 52)
-        .background(Palette.panel)
+        .frame(height: 48)
+        .background(Palette.barBg)
         .onChange(of: mode) { _, _ in exportHint = nil }
     }
 
@@ -281,11 +343,11 @@ private struct OCRChipButtonStyle: ButtonStyle {
             .font(.system(size: 11.5, weight: .medium))
             .foregroundStyle(Palette.ink)
             .padding(.horizontal, 10)
-            .frame(height: 28)
-            .background(configuration.isPressed ? Palette.line : hovered ? Palette.accentSoft : Palette.panel,
-                        in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 7).stroke(Palette.line))
-            .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .frame(height: 26)
+            .background(configuration.isPressed ? Palette.line : hovered ? Palette.controlHover : Palette.controlBg,
+                        in: RoundedRectangle(cornerRadius: 6.5, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 6.5, style: .continuous).stroke(Palette.line, lineWidth: 1))
+            .contentShape(RoundedRectangle(cornerRadius: 6.5, style: .continuous))
             .opacity(isEnabled ? 1 : 0.4)
             .onHover { hovered = $0 }
     }

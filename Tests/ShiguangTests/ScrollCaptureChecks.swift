@@ -80,6 +80,47 @@ struct ScrollCaptureChecks {
         try require(stitcher.height == 550, "Keep the last matched frame for manual recovery")
     }
 
+    @MainActor static func oversizedScrollFindsOverlapByScrollingBack() throws {
+        let source = document()
+        var stitcher = ScrollStitcher()
+        _ = try stitcher.append(frame(source, offset: 0))
+        var offset = 900
+        var recovery = ScrollCaptureGapRecovery(viewportHeight: 400)
+        var found = false
+        for _ in 0..<12 {
+            let result = try stitcher.append(frame(source, offset: offset))
+            if result == .backwards || result == .unchanged ||
+                (offset < 400 && result != .noOverlap) {
+                found = true
+                break
+            }
+            try require(result == .noOverlap,
+                        "An unmatched frame must not be stitched (offset \(offset), \(result))")
+            let amount = try { () throws -> Int in
+                guard let value = recovery.nextScroll() else { throw CheckFailure(message: "Recovery stopped too early") }
+                return value
+            }()
+            offset = max(0, offset - amount)
+        }
+        try require(found && recovery.isActive, "Small reverse steps must rediscover the last matched frame")
+        recovery.reset()
+        let resumed = try stitcher.append(frame(source, offset: offset + 80))
+        try require(resumed == .appended(80), "Capture must resume forward from the recovered position")
+        let output = try stitcher.result()
+        try require(pixels(output) == pixels(frame(source, offset: 0, height: offset + 480)),
+                    "Recovery must not duplicate or omit document rows")
+    }
+
+    @MainActor static func gapRecoveryHasBoundedSteps() throws {
+        var recovery = ScrollCaptureGapRecovery(viewportHeight: 1000, maximumSteps: 6)
+        var amounts: [Int] = []
+        while let amount = recovery.nextScroll() { amounts.append(amount) }
+        try require(amounts == [80, 160, 240, 320, 320, 320],
+                    "Recovery must start gently and cap its reverse step")
+        try require(!recovery.isActive || recovery.nextScroll() == nil,
+                    "Recovery must stop after a bounded number of attempts")
+    }
+
     static func allNoOverlapStillReturnsCurrentFrame() throws {
         let source = document()
         var stitcher = ScrollStitcher()
@@ -260,6 +301,8 @@ struct ScrollCaptureChecks {
             ("exact_overlap_and_lossless_pixel_composition", exactComposition),
             ("duplicate_end_and_backward_scroll_recovery", duplicateAndReverse),
             ("missing_overlap_is_rejected_and_recoverable", gapAndRecovery),
+            ("oversized_scroll_finds_overlap_by_scrolling_back", oversizedScrollFindsOverlapByScrollingBack),
+            ("gap_recovery_has_bounded_steps", gapRecoveryHasBoundedSteps),
             ("all_no_overlap_still_returns_current_frame", allNoOverlapStillReturnsCurrentFrame),
             ("fixed_footer_appears_only_once", fixedFooter),
             ("size_and_memory_limits_preserve_partial_capture", limitsAndResize),

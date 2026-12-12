@@ -1,19 +1,186 @@
+import AppKit
 import SwiftUI
 import Translation
 
+enum LauncherActiveMode: Equatable {
+    case codec(EncodingMode)
+    case randomAll
+
+    var title: String {
+        switch self {
+        case .codec(let mode): return mode.title
+        case .randomAll: return L("随机数据")
+        }
+    }
+
+    var badge: String {
+        switch self {
+        case .codec(.base64): return "b64"
+        case .codec(.url): return "url"
+        case .codec(let mode): return mode.rawValue
+        case .randomAll: return "random"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .codec: return "chevron.left.forwardslash.chevron.right"
+        case .randomAll: return "dice"
+        }
+    }
+
+    var placeholder: String {
+        switch self {
+        case .codec(.base64):
+            return L("输入文本或 Base64，自动编码与解码")
+        case .codec(.url):
+            return L("输入文本或 URL 编码，自动转换")
+        case .codec:
+            return L("输入要转换的内容")
+        case .randomAll:
+            return L("筛选数据类型，或按 ⌘R 刷新全部")
+        }
+    }
+
+    static func fromSpaceTrigger(_ rawToken: String) -> Self? {
+        let lower = rawToken.lowercased()
+        switch lower {
+        case "b64", "base64":
+            return .codec(.base64)
+        case "url":
+            return .codec(.url)
+        default:
+            if QuickLauncherCommand.isAllRandomKeyword(lower) {
+                return .randomAll
+            }
+            return nil
+        }
+    }
+}
+
+enum LauncherBuiltinAction: String, CaseIterable, Identifiable {
+    case toolbox
+    case regionCapture
+    case captureTranslate
+    case scrollCapture
+    case recordMP4
+    case recordGIF
+    case clipboard
+    case quickActions
+    case textTranslate
+    case settings
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .toolbox: return L("工具箱")
+        case .regionCapture: return L("区域截图")
+        case .captureTranslate: return L("截图并翻译")
+        case .scrollCapture: return L("长截图")
+        case .recordMP4: return L("录制 MP4 视频")
+        case .recordGIF: return L("录制 GIF 动图")
+        case .clipboard: return L("剪贴板历史")
+        case .quickActions: return L("快捷操作")
+        case .textTranslate: return L("文字翻译")
+        case .settings: return L("偏好设置")
+        }
+    }
+
+    var detail: String {
+        switch self {
+        case .toolbox: return L("JSON、Base64、URL 与编码转换")
+        case .regionCapture: return L("框选屏幕区域进行标注、OCR 或原图翻译")
+        case .captureTranslate: return L("框选屏幕文字并直接翻译")
+        case .scrollCapture: return L("滚动页面拼接生成完整长图")
+        case .recordMP4: return L("框选区域录制高清 MP4 视频")
+        case .recordGIF: return L("框选区域录制轻量 GIF 动图")
+        case .clipboard: return L("搜索并粘贴最近的剪贴板记录")
+        case .quickActions: return L("管理自定义快捷操作与测试数据")
+        case .textTranslate: return L("打开双栏文本翻译窗口")
+        case .settings: return L("配置快捷键、翻译服务与超级右键")
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .toolbox: return "wrench.and.screwdriver"
+        case .regionCapture: return "viewfinder"
+        case .captureTranslate: return "character.bubble"
+        case .scrollCapture: return "arrow.up.and.down.viewfinder"
+        case .recordMP4: return "record.circle"
+        case .recordGIF: return "sparkles.rectangle.stack"
+        case .clipboard: return "doc.on.clipboard"
+        case .quickActions: return "bolt.fill"
+        case .textTranslate: return "globe"
+        case .settings: return "gearshape"
+        }
+    }
+
+    var keywords: [String] {
+        switch self {
+        case .toolbox:
+            return ["json", "工具箱", "编码", "解码", "toolbox", "gjx"]
+        case .regionCapture:
+            return ["截图", "区域截图", "screenshot", "capture", "ss", "jt", "ocr", "文字识别"]
+        case .captureTranslate:
+            return ["截图翻译", "截图并翻译", "翻译截图", "jtfy"]
+        case .scrollCapture:
+            return ["长截图", "滚动截图", "scrollcapture", "cjt"]
+        case .recordMP4:
+            return ["录屏", "录制视频", "录制mp4", "record", "mp4", "lp"]
+        case .recordGIF:
+            return ["gif", "录制gif", "动图", "dtlz"]
+        case .clipboard:
+            return ["剪贴板", "剪切板", "剪贴板历史", "clipboard", "cb", "jtb"]
+        case .quickActions:
+            return ["快捷操作", "测试数据", "quickactions", "kjcz"]
+        case .textTranslate:
+            return ["文字翻译", "文本翻译", "翻译", "translate", "fy"]
+        case .settings:
+            return ["偏好设置", "设置", "preferences", "settings", "sz"]
+        }
+    }
+
+    static func matching(_ rawQuery: String) -> [Self] {
+        let lower = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lower.isEmpty else { return [] }
+        let scored = allCases.compactMap { action -> (Self, Int)? in
+            if action.keywords.contains(lower) || action.title.lowercased() == lower {
+                return (action, 0)
+            }
+            if action.keywords.contains(where: { $0.hasPrefix(lower) }) ||
+                action.title.lowercased().hasPrefix(lower) {
+                return (action, 1)
+            }
+            if lower.count >= 2,
+               (action.keywords.contains(where: { $0.contains(lower) }) ||
+                action.title.lowercased().contains(lower)) {
+                return (action, 2)
+            }
+            return nil
+        }
+        return scored.sorted { $0.1 < $1.1 }.map(\.0)
+    }
+}
+
 /// Merged launcher: opens local apps and files, and keeps the quick-input
-/// commands (variable naming, random data) that used to live in their own panel.
+/// commands (variable naming, random test data and user-defined quick actions).
 struct QuickToolView: View {
     @ObservedObject var model: AppModel
-    let onCopy: (String) -> String?
+    /// Copies the value, then pastes it at the caret of the app the launcher
+    /// was opened from. Falls back to a plain copy when there is no text field.
+    let onInsert: (String) -> String?
     /// Closes the launcher. `restoreFocus` is false when the launcher handed
-    /// off to another PawShot window that should keep the focus.
+    /// off to another NookBox window that should keep the focus.
     let onClose: (_ restoreFocus: Bool) -> Void
     let onHeightChange: (CGFloat) -> Void
 
     @StoredState private var query = ""
+    @StoredState private var activeMode: LauncherActiveMode?
     @StoredState private var selectedIndex = 0
     @StoredState private var generatedValues: [RandomDataType: String] = [:]
+    @StoredState private var customValues: [UUID: String] = [:]
     @StoredState private var errorMessage: String?
     @StoredState private var translatedChinese = ""
     @StoredState private var translatedEnglish = ""
@@ -28,6 +195,7 @@ struct QuickToolView: View {
     @StoredState private var codecPreview: (request: LauncherCodecRequest, encoded: String, decoded: Result<String, Error>)?
     @StoredState private var reportedHeight: CGFloat = QuickToolView.collapsedHeight
     @StoredState private var shrinkTask: Task<Void, Never>?
+    @StoredState private var keyMonitor: Any?
     @StateObject private var index = LauncherIndex.shared
     @FocusState private var inputFocused: Bool
 
@@ -35,27 +203,61 @@ struct QuickToolView: View {
     static let collapsedHeight: CGFloat = 66
     private let rowHeight: CGFloat = 46
     private let rowSpacing: CGFloat = 3
+    private let maxVisibleRows = 8
     private let maximumCommandResults = 4
     private let maximumEntries = 5
 
     private enum Row: Identifiable {
         case command(QuickLauncherCommand)
+        case custom(CustomQuickAction)
+        case randomAllEntry
         case entry(LauncherEntry)
-        case toolbox
+        case builtin(LauncherBuiltinAction)
         case codec(decoding: Bool)
+        case color(LauncherColorPreview, LauncherColorPreview.Item)
+        case timestamp(title: String, detail: String, value: String)
+        case localIP(LocalIPAddress)
 
         var id: String {
             switch self {
             case .command(let command): return command.id
+            case .custom(let action): return "custom.\(action.id.uuidString)"
+            case .randomAllEntry: return "command.randomAll"
             case .entry(let entry): return entry.id
-            case .toolbox: return "toolbox"
+            case .builtin(let action): return "builtin.\(action.id)"
             case .codec(let decoding): return decoding ? "codec.decode" : "codec.encode"
+            case .color(_, let item): return "color.\(item.id)"
+            case .timestamp(let title, _, _): return "ts.\(title)"
+            case .localIP(let item): return "localip.\(item.id)"
             }
         }
     }
 
+    private var effectiveCodecRequest: LauncherCodecRequest? {
+        if case .codec(let mode) = activeMode {
+            return LauncherCodecRequest(mode == .base64 ? "b64 \(query)" : "url \(query)")
+        }
+        return LauncherCodecRequest(query)
+    }
+
     private var invocation: QuickLauncherInvocation? {
-        QuickLauncherParser.invocation(from: query)
+        switch activeMode {
+        case .codec, .randomAll:
+            return nil
+        case nil:
+            return QuickLauncherParser.invocation(from: query)
+        }
+    }
+
+    /// Custom actions whose keyword or title matches the current query.
+    private var matchingCustomActions: [CustomQuickAction] {
+        let value = trimmedQuery.lowercased()
+        guard !value.isEmpty, activeMode == nil else { return [] }
+        return model.customQuickActions.filter { action in
+            action.normalizedKeyword == value ||
+                action.normalizedTitle.lowercased().contains(value) ||
+                (!action.normalizedKeyword.isEmpty && action.normalizedKeyword.contains(value))
+        }
     }
 
     private var trimmedQuery: String {
@@ -73,27 +275,56 @@ struct QuickToolView: View {
         }
     }
 
-    private var commands: [QuickLauncherCommand] {
-        if let invocation {
-            return [invocation.command]
-        }
-        if !matchingCommands.isEmpty {
-            return Array(matchingCommands.prefix(maximumCommandResults))
-        }
-        return []
-    }
-
     private var rows: [Row] {
-        if let request = LauncherCodecRequest(query) {
-            return request.input.isEmpty ? [.codec(decoding: false)] : [.codec(decoding: false), .codec(decoding: true)]
+        // 1. Sub-input active pill modes
+        if let activeMode {
+            switch activeMode {
+            case .codec:
+                if let request = effectiveCodecRequest {
+                    return request.input.isEmpty
+                        ? [.codec(decoding: false)]
+                        : [.codec(decoding: false), .codec(decoding: true)]
+                }
+                return []
+            case .randomAll:
+                let filter = trimmedQuery.lowercased()
+                let types = RandomDataType.allCases.filter { type in
+                    guard !filter.isEmpty else { return true }
+                    let cmd = QuickLauncherCommand.random(type)
+                    return type.title.lowercased().contains(filter) ||
+                        cmd.trigger.lowercased().contains(filter) ||
+                        cmd.aliases.contains { $0.lowercased().contains(filter) }
+                }
+                return types.map { .command(.random($0)) }
+            }
         }
-        if invocation != nil {
-            return commands.map(Row.command)
-        }
-        var result: [Row] = []
+
         if trimmedQuery.isEmpty {
             return []
         }
+
+        // 2. Direct codec commands (`b64 ...`, `url ...`)
+        if let request = effectiveCodecRequest {
+            return request.input.isEmpty ? [.codec(decoding: false)] : [.codec(decoding: false), .codec(decoding: true)]
+        }
+
+        // 3. Instant color converter (`#0C6EF3`, `rgb(...)`, `hsl(...)`)
+        if let color = LauncherColorPreview.parse(trimmedQuery) {
+            return color.items.map { .color(color, $0) }
+        }
+
+        // 4. Instant pasted Unix timestamp converter (10 or 13 digits)
+        if let ts = LauncherTimestampPreview.parse(trimmedQuery) {
+            let altUnitTitle = trimmedQuery.count == 13 ? L("Unix 时间戳（秒）") : L("Unix 时间戳（毫秒）")
+            let altUnitValue = trimmedQuery.count == 13 ? ts.unixSeconds : ts.unixMilliseconds
+            return [
+                .timestamp(title: L("本地时间"), detail: "yyyy-MM-dd HH:mm:ss", value: ts.localDateTime),
+                .timestamp(title: "ISO 8601 (UTC)", detail: L("标准国际时间"), value: ts.iso8601UTC),
+                .timestamp(title: altUnitTitle, detail: L("转换时间精度"), value: altUnitValue)
+            ]
+        }
+
+        // 5. File system path navigation (`/Users/...`)
         if trimmedQuery.hasPrefix("/") {
             let path = (trimmedQuery as NSString).expandingTildeInPath
             let url = URL(fileURLWithPath: path)
@@ -101,20 +332,54 @@ struct QuickToolView: View {
             let exists = FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory)
             let detail: String
             if exists {
-                detail = isDirectory.boolValue ? "文件夹 · 回车打开" : "文件 · 回车在访达中显示"
+                detail = isDirectory.boolValue ? L("文件夹 · 回车打开") : L("文件 · 回车在访达中显示")
             } else {
-                detail = "路径不存在 · 回车打开上级文件夹"
+                detail = L("路径不存在 · 回车打开上级文件夹")
             }
             return [.entry(LauncherEntry(kind: .path, title: path,
                                          subtitle: detail, url: url))]
         }
+
+        // 6. All-random keyword (`random`, `随机数据`, `假数据`)
+        if QuickLauncherCommand.isAllRandomKeyword(trimmedQuery) {
+            return RandomDataType.allCases.map { .command(.random($0)) }
+        }
+
+        // 7. Exact custom action keyword (`testuser`) wins over everything below.
+        if let action = model.customQuickAction(matching: trimmedQuery) {
+            return [.custom(action)]
+        }
+
+        // 8. Local machine addresses (`ip`) before the random sample generator.
+        if LocalNetworkInfo.matchesQuery(trimmedQuery) {
+            let addresses = LocalNetworkInfo.addresses()
+            // Fall back to the random generator only when no interface is up.
+            return addresses.isEmpty ? [.command(.random(.ipv4))] : addresses.map(Row.localIP)
+        }
+
+        // 9. Random command invocation
+        if let invocation {
+            var combined: [Row] = [.command(invocation.command)]
+            combined += matchingCustomActions.map(Row.custom)
+            combined += index.matchingApplications(trimmedQuery, limit: 3).map(Row.entry)
+            return combined
+        }
+
         let lower = trimmedQuery.lowercased()
         if lower == "json" || lower == "工具箱" {
-            return [.toolbox]
+            return [.builtin(.toolbox)]
         }
+
+        var result: [Row] = []
+        result += matchingCustomActions.map(Row.custom)
         result += index.matchingApplications(trimmedQuery, limit: maximumEntries).map(Row.entry)
+        let builtins = LauncherBuiltinAction.matching(trimmedQuery)
+        result += builtins.prefix(2).map(Row.builtin)
+        if "random".hasPrefix(lower) || "随机数据".contains(lower) || "假数据".contains(lower) {
+            result.append(.randomAllEntry)
+        }
         result += fileEntries.map(Row.entry)
-        result += commands.map(Row.command)
+        result += matchingCommands.prefix(maximumCommandResults).map(Row.command)
         return result
     }
 
@@ -123,33 +388,52 @@ struct QuickToolView: View {
         return rows[min(max(selectedIndex, 0), rows.count - 1)]
     }
 
-    private func argument(for command: QuickLauncherCommand) -> String {
-        if let invocation, invocation.command == command {
-            return invocation.argument
-        }
-        return ""
-    }
-
     private func output(for command: QuickLauncherCommand) -> String {
         switch command {
         case .random(let type):
             return generatedValues[type] ?? ""
-        case .variable(let style):
-            let value = argument(for: command)
-            guard !value.isEmpty else { return "" }
-            if ChineseEnglishGlossary.containsChinese(value) {
-                guard translatedChinese == value, !translatedEnglish.isEmpty else { return "" }
-                return VariableNameTransformer.convertEnglish(translatedEnglish, style: style)
-            }
+        case .variable:
+            return variableName(for: command) ?? ""
+        }
+    }
+
+    /// The argument typed after a variable command (`xt 用户登录`).
+    private func argument(for command: QuickLauncherCommand) -> String {
+        guard let invocation, invocation.command == command else { return "" }
+        return invocation.argument
+    }
+
+    /// Resolves the variable name for a style, translating Chinese first when
+    /// the built-in glossary cannot cover the phrase.
+    private func variableName(for command: QuickLauncherCommand) -> String? {
+        guard case .variable(let style) = command else { return nil }
+        let value = argument(for: command).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !value.isEmpty else { return nil }
+        guard ChineseEnglishGlossary.containsChinese(value) else {
             return VariableNameTransformer.convertEnglish(value, style: style)
         }
+        guard translatedChinese == value, !translatedEnglish.isEmpty else { return nil }
+        return VariableNameTransformer.convertEnglish(translatedEnglish, style: style)
+    }
+
+    /// Read-only in the view body; values are seeded by `seedCustomValues()`.
+    private func output(for action: CustomQuickAction) -> String {
+        customValues[action.id] ?? model.renderQuickActionTemplate(action.template)
+    }
+
+    private var hasFooterContent: Bool {
+        errorMessage != nil || translationError != nil || isTranslatingChinese
+    }
+
+    private var visibleRowCount: Int {
+        min(rows.count, maxVisibleRows)
     }
 
     private var resultsPanelHeight: CGFloat {
         guard !rows.isEmpty else { return 0 }
-        let rowsHeight = CGFloat(rows.count) * rowHeight
-        let spacing = CGFloat(max(rows.count - 1, 0)) * rowSpacing
-        return 12 + rowsHeight + spacing + 25
+        let rowsHeight = CGFloat(visibleRowCount) * rowHeight
+        let spacing = CGFloat(max(visibleRowCount - 1, 0)) * rowSpacing
+        return 12 + rowsHeight + spacing + (hasFooterContent ? 25 : 0)
     }
 
     private var preferredHeight: CGFloat {
@@ -168,7 +452,7 @@ struct QuickToolView: View {
         .background(Color.clear)
         .foregroundStyle(Palette.ink)
         .tint(Palette.accent)
-        .preferredColorScheme(.light)
+        .preferredColorScheme(model.appearanceMode.preferredColorScheme)
         .onExitCommand { onClose(true) }
         .background {
             QuickTranslationBridge(
@@ -181,22 +465,31 @@ struct QuickToolView: View {
         .onAppear {
             seedGeneratedValues()
             index.loadIfNeeded()
+            installKeyMonitor()
             Task { @MainActor in
                 try? await Task.sleep(for: .milliseconds(120))
                 inputFocused = true
             }
         }
-        .onChange(of: query) { _, _ in
-            selectedIndex = 0
-            errorMessage = nil
-            let effective = LauncherCodecRequest(query) == nil ? invocation : nil
-            updateTranslation(for: effective)
-            seedRandomValueIfNeeded(for: effective?.command)
-            scheduleFileSearch()
+        .onChange(of: query) { _, newValue in
+            if activeMode == nil,
+               newValue.hasSuffix(" "),
+               !newValue.hasPrefix(" ") {
+                let candidate = String(newValue.dropLast())
+                if !candidate.contains(where: \.isWhitespace),
+                   let triggered = LauncherActiveMode.fromSpaceTrigger(candidate) {
+                    enterMode(triggered)
+                    return
+                }
+            }
+            refreshQueryEffects()
         }
-        .task(id: query) {
+        .onChange(of: activeMode) { _, _ in
+            refreshQueryEffects()
+        }
+        .task(id: effectiveCodecRequest) {
             codecPreview = nil
-            guard let request = LauncherCodecRequest(query), !request.input.isEmpty else { return }
+            guard let request = effectiveCodecRequest, !request.input.isEmpty else { return }
             let result: (encoded: String, decoded: Result<String, Error>)
             if request.input.utf8.count <= 4096 {
                 result = request.preview()
@@ -204,16 +497,147 @@ struct QuickToolView: View {
                 do { try await Task.sleep(for: .milliseconds(120)) } catch { return }
                 result = await Task.detached(priority: .userInitiated) { request.preview() }.value
             }
-            guard !Task.isCancelled, LauncherCodecRequest(query) == request else { return }
+            guard !Task.isCancelled, effectiveCodecRequest == request else { return }
             codecPreview = (request, result.encoded, result.decoded)
         }
         .onChange(of: preferredHeight, initial: true) { _, height in
             reportPanelHeight(height)
         }
         .onDisappear {
+            removeKeyMonitor()
             translationTimeoutTask?.cancel()
             fileSearchTask?.cancel()
             shrinkTask?.cancel()
+        }
+    }
+
+    private func refreshQueryEffects() {
+        selectedIndex = 0
+        errorMessage = nil
+        let effective = effectiveCodecRequest == nil ? invocation : nil
+        updateTranslation(for: effective)
+        seedRandomValueIfNeeded(for: effective?.command)
+        seedCustomValues()
+        scheduleFileSearch()
+    }
+
+    private func enterMode(_ mode: LauncherActiveMode) {
+        activeMode = mode
+        if !query.isEmpty {
+            query = ""
+        } else {
+            selectedIndex = 0
+            errorMessage = nil
+        }
+        if case .randomAll = mode {
+            seedGeneratedValues()
+        }
+        inputFocused = true
+    }
+
+    private func exitMode() {
+        guard activeMode != nil else { return }
+        activeMode = nil
+        selectedIndex = 0
+        errorMessage = nil
+        inputFocused = true
+    }
+
+    private func installKeyMonitor() {
+        removeKeyMonitor()
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            handleLocalKeyEvent(event) ? nil : event
+        }
+    }
+
+    private func removeKeyMonitor() {
+        if let keyMonitor {
+            NSEvent.removeMonitor(keyMonitor)
+            self.keyMonitor = nil
+        }
+    }
+
+    private func handleLocalKeyEvent(_ event: NSEvent) -> Bool {
+        guard let window = event.window,
+              window.isKeyWindow,
+              window.level == .floating else {
+            return false
+        }
+        if let textView = window.firstResponder as? NSTextView, textView.hasMarkedText() {
+            return false
+        }
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+
+        // Backspace on empty sub-input exits the uTools-style command pill cleanly.
+        if event.keyCode == 51, flags.isEmpty, query.isEmpty, activeMode != nil {
+            exitMode()
+            return true
+        }
+
+        // Tab enters sub-input pill mode for commands/codecs, or cycles rows.
+        if event.keyCode == 48, flags.isEmpty {
+            if tryEnterSubInputFromSelection() {
+                return true
+            }
+            if !rows.isEmpty {
+                selectedIndex = (selectedDisplayIndex + 1) % rows.count
+                return true
+            }
+        }
+
+        // ⌘1 .. ⌘9 quick-selects and triggers row 1..9 just like uTools.
+        if flags == .command, let chars = event.charactersIgnoringModifiers, chars.count == 1 {
+            if let number = Int(chars), (1...9).contains(number) {
+                let targetIndex = number - 1
+                if targetIndex < rows.count {
+                    selectedIndex = targetIndex
+                    activateSelection()
+                    return true
+                }
+            }
+            if chars.lowercased() == "r", hasRegenerableRowVisible {
+                regenerateRandomValues()
+                return true
+            }
+        }
+
+        return false
+    }
+
+    /// ⌘R refreshes every random value on screen, including custom actions.
+    private var hasRegenerableRowVisible: Bool {
+        if case .randomAll = activeMode { return true }
+        return rows.contains { row in
+            switch row {
+            case .command(.random), .custom: return true
+            default: return false
+            }
+        }
+    }
+
+    private func regenerateRandomValues() {
+        for type in RandomDataType.allCases {
+            generatedValues[type] = RandomDataGenerator.generate(type)
+        }
+        for action in model.customQuickActions {
+            customValues[action.id] = model.renderQuickActionTemplate(action.template)
+        }
+    }
+
+    private func tryEnterSubInputFromSelection() -> Bool {
+        guard let selectedRow else { return false }
+        switch selectedRow {
+        case .codec:
+            if activeMode == nil, let request = effectiveCodecRequest, request.input.isEmpty {
+                enterMode(.codec(request.mode))
+                return true
+            }
+            return false
+        case .randomAllEntry:
+            enterMode(.randomAll)
+            return true
+        default:
+            return false
         }
     }
 
@@ -246,13 +670,20 @@ struct QuickToolView: View {
 
     private var searchBar: some View {
         HStack(spacing: 10) {
-            Image(systemName: "magnifyingglass")
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(.white)
-                .frame(width: 32, height: 32)
-                .background(Palette.accent, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            if let activeMode {
+                activeModePill(activeMode)
+            } else {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 32, height: 32)
+                    .background(Palette.accent, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            }
 
-            TextField("搜索应用、文件，或输入 xt / name / 地址", text: $query)
+            TextField(
+                activeMode?.placeholder ?? L("搜索应用、文件，或输入快捷语 / #HEX / 随机数据"),
+                text: $query
+            )
                 .textFieldStyle(.plain)
                 .font(.system(size: 15, weight: .medium))
                 .focused($inputFocused)
@@ -265,6 +696,27 @@ struct QuickToolView: View {
                     moveSelection(1)
                     return .handled
                 }
+
+            if hasRegenerableRowVisible {
+                Button {
+                    regenerateRandomValues()
+                    inputFocused = true
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 10, weight: .semibold))
+                        Text("⌘R")
+                            .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                    }
+                    .foregroundStyle(Palette.muted)
+                    .padding(.horizontal, 7)
+                    .frame(height: 24)
+                    .background(Palette.controlBg, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).stroke(Palette.line))
+                }
+                .buttonStyle(.plain)
+                .help(L("重新生成随机数据 (⌘R)"))
+            }
 
             if !query.isEmpty {
                 Button {
@@ -281,35 +733,83 @@ struct QuickToolView: View {
         }
         .padding(.horizontal, 10)
         .frame(height: 54)
-        .background(Palette.panel, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Palette.line))
-        .shadow(color: Palette.shadow, radius: 12, y: 4)
+        .background { PorcelainBarBackground(cornerRadius: 12, shadowRadius: 14, shadowY: 5) }
+    }
+
+    private func activeModePill(_ mode: LauncherActiveMode) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: mode.symbol)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.white)
+                .frame(width: 22, height: 22)
+                .background(Palette.accent, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+
+            Text(mode.title)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(Palette.ink)
+                .lineLimit(1)
+
+            Text(mode.badge)
+                .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                .foregroundStyle(Palette.accent)
+                .padding(.horizontal, 5)
+                .frame(height: 17)
+                .background(Palette.panel.opacity(0.9), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+
+            Button {
+                exitMode()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 8.5, weight: .bold))
+                    .foregroundStyle(Palette.muted)
+                    .frame(width: 16, height: 16)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(L("退出当前指令"))
+        }
+        .padding(.leading, 5)
+        .padding(.trailing, 6)
+        .frame(height: 32)
+        .background(Palette.accentSoft, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .stroke(Palette.accent.opacity(0.35), lineWidth: 1)
+        }
+        .fixedSize()
     }
 
     private var resultsPanel: some View {
         VStack(spacing: 0) {
-            ScrollView {
-                LazyVStack(spacing: rowSpacing) {
-                    ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
-                        rowView(row, index: index)
+            ScrollViewReader { proxy in
+                ScrollView(showsIndicators: false) {
+                    LazyVStack(spacing: rowSpacing) {
+                        ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
+                            rowView(row, index: index)
+                                .id(row.id)
+                        }
+                    }
+                }
+                .scrollIndicators(.hidden)
+                .frame(height: CGFloat(visibleRowCount) * rowHeight +
+                       CGFloat(max(visibleRowCount - 1, 0)) * rowSpacing)
+                .onChange(of: selectedDisplayIndex) { _, target in
+                    guard target < rows.count else { return }
+                    withAnimation(.easeOut(duration: 0.12)) {
+                        proxy.scrollTo(rows[target].id, anchor: .center)
                     }
                 }
             }
-            .scrollIndicators(.hidden)
-            .frame(height: CGFloat(rows.count) * rowHeight +
-                   CGFloat(max(rows.count - 1, 0)) * rowSpacing)
 
             resultsFooter
         }
         .padding(6)
-        .background(Palette.panel, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).stroke(Palette.line))
-        .shadow(color: Palette.shadow, radius: 12, y: 4)
+        .background { PorcelainBarBackground(cornerRadius: 11, shadowRadius: 14, shadowY: 5) }
     }
 
     @ViewBuilder
     private var resultsFooter: some View {
-        if errorMessage != nil || translationError != nil || isTranslatingChinese {
+        if hasFooterContent {
             HStack(spacing: 8) {
                 if let errorMessage {
                     Text(errorMessage).foregroundStyle(Palette.danger).lineLimit(1)
@@ -318,7 +818,7 @@ struct QuickToolView: View {
                 } else if isTranslatingChinese {
                     HStack(spacing: 5) {
                         ProgressView().controlSize(.mini)
-                        Text("翻译中")
+                        Text(L("翻译中"))
                     }
                     .foregroundStyle(Palette.muted)
                 }
@@ -337,29 +837,109 @@ struct QuickToolView: View {
         switch row {
         case .command(let command):
             commandRow(command, index: rowIndex)
+        case .custom(let action):
+            actionCardRow(
+                index: rowIndex,
+                symbol: "wand.and.stars",
+                title: action.normalizedTitle,
+                badge: action.normalizedKeyword.isEmpty ? nil : action.normalizedKeyword,
+                detail: output(for: action),
+                trailingText: nil,
+                actionLabel: L("复制")
+            )
+        case .randomAllEntry:
+            actionCardRow(
+                index: rowIndex,
+                symbol: "dice",
+                title: L("随机测试数据"),
+                badge: "random",
+                detail: L("查看全部 12 种假数据生成器（姓名、身份证、银行卡、时间戳等）"),
+                trailingText: nil,
+                actionLabel: L("进入")
+            )
         case .entry(let entry):
             entryRow(entry, index: rowIndex)
-        case .toolbox:
-            toolboxRow(index: rowIndex, title: L("工具箱"), detail: L("JSON、Base64、URL 与编码转换"), action: L("打开"))
+        case .builtin(let action):
+            actionCardRow(
+                index: rowIndex,
+                symbol: action.symbol,
+                title: action.title,
+                badge: nil,
+                detail: action.detail,
+                trailingText: nil,
+                actionLabel: L("打开")
+            )
         case .codec(let decoding):
-            if let request = LauncherCodecRequest(query) {
+            if let request = effectiveCodecRequest {
                 if request.input.isEmpty {
-                    toolboxRow(index: rowIndex, title: request.mode.title,
-                               detail: request.mode == .base64 ? "b64 5L2g5aW9" : "url Hello%20World",
-                               action: L("输入"))
+                    actionCardRow(
+                        index: rowIndex,
+                        symbol: "chevron.left.forwardslash.chevron.right",
+                        title: request.mode.title,
+                        badge: request.mode == .base64 ? "b64" : "url",
+                        detail: request.mode == .base64 ? "b64 5L2g5aW9 → 你好" : "url Hello%20World → Hello World",
+                        trailingText: nil,
+                        actionLabel: L("输入")
+                    )
                 } else {
                     let result = codecResult(for: request, decoding: decoding)
                     let title = request.mode.title + " · " + L(decoding ? "解码" : "编码")
                     switch result {
                     case .success(let text):
-                        toolboxRow(index: rowIndex, title: title, detail: String(text.prefix(180)), action: L("复制"))
+                        actionCardRow(
+                            index: rowIndex,
+                            symbol: "chevron.left.forwardslash.chevron.right",
+                            title: title,
+                            badge: nil,
+                            detail: String(text.prefix(180)),
+                            trailingText: nil,
+                            actionLabel: L("复制")
+                        )
                     case .failure(let error):
-                        toolboxRow(index: rowIndex, title: title, detail: error.localizedDescription, action: "").disabled(true)
+                        actionCardRow(
+                            index: rowIndex,
+                            symbol: "exclamationmark.triangle",
+                            title: title,
+                            badge: nil,
+                            detail: error.localizedDescription,
+                            trailingText: nil,
+                            actionLabel: ""
+                        ).disabled(true)
                     case nil:
-                        toolboxRow(index: rowIndex, title: title, detail: "…", action: "").disabled(true)
+                        actionCardRow(
+                            index: rowIndex,
+                            symbol: "ellipsis",
+                            title: title,
+                            badge: nil,
+                            detail: "…",
+                            trailingText: nil,
+                            actionLabel: ""
+                        ).disabled(true)
                     }
                 }
             }
+        case .color(let color, let item):
+            colorRow(color: color, item: item, index: rowIndex)
+        case .timestamp(let title, let detail, let value):
+            actionCardRow(
+                index: rowIndex,
+                symbol: "clock",
+                title: title,
+                badge: nil,
+                detail: detail,
+                trailingText: value,
+                actionLabel: L("复制")
+            )
+        case .localIP(let item):
+            actionCardRow(
+                index: rowIndex,
+                symbol: "network",
+                title: L("本机 IP"),
+                badge: item.interface,
+                detail: L(item.kind.titleKey),
+                trailingText: item.address,
+                actionLabel: L("复制")
+            )
         }
     }
 
@@ -368,51 +948,121 @@ struct QuickToolView: View {
         return decoding ? preview.decoded : .success(preview.encoded)
     }
 
-    private func toolboxRow(index rowIndex: Int, title: String, detail: String, action: String) -> some View {
+    private func colorRow(color: LauncherColorPreview,
+                          item: LauncherColorPreview.Item,
+                          index rowIndex: Int) -> some View {
         let selected = rowIndex == selectedDisplayIndex
         return Button {
             selectedIndex = rowIndex
             activateSelection()
         } label: {
             HStack(spacing: 11) {
-                Image(systemName: "wrench.and.screwdriver")
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(Color(.sRGB,
+                                red: color.redFraction,
+                                green: color.greenFraction,
+                                blue: color.blueFraction,
+                                opacity: color.alpha))
+                    .frame(width: 28, height: 28)
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .stroke(Palette.ink.opacity(0.18), lineWidth: 1)
+                    }
+
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(L("颜色转换"))
+                            .font(.system(size: 11.5, weight: .semibold))
+                        Text(item.label)
+                            .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(selected ? Palette.accent : Palette.muted)
+                            .padding(.horizontal, 5)
+                            .frame(height: 17)
+                            .background(selected ? Palette.panel : Palette.background,
+                                        in: RoundedRectangle(cornerRadius: 4))
+                    }
+                    Text(L("点击或按回车复制该格式色值"))
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(Palette.muted)
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 8)
+
+                Text(item.value)
+                    .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(selected ? Palette.ink : Palette.muted)
+                    .lineLimit(1)
+
+                shortcutAccessory(rowIndex: rowIndex, selected: selected, showReturn: true)
+            }
+            .modifier(LauncherRowChrome(selected: selected, height: rowHeight))
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering in
+            if hovering { selectedIndex = rowIndex }
+        }
+        .accessibilityLabel("\(item.label) \(item.value)")
+    }
+
+    private func actionCardRow(index rowIndex: Int,
+                               symbol: String,
+                               title: String,
+                               badge: String?,
+                               detail: String,
+                               trailingText: String?,
+                               actionLabel: String) -> some View {
+        let selected = rowIndex == selectedDisplayIndex
+        return Button {
+            selectedIndex = rowIndex
+            activateSelection()
+        } label: {
+            HStack(spacing: 11) {
+                Image(systemName: symbol)
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(selected ? .white : Palette.accent)
                     .frame(width: 28, height: 28)
                     .background(selected ? Palette.accent : Palette.accentSoft,
                                 in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(title)
-                        .font(.system(size: 11.5, weight: .semibold))
+                    HStack(spacing: 6) {
+                        highlightedText(title, matching: activeMode == nil ? trimmedQuery : "")
+                            .font(.system(size: 11.5, weight: .semibold))
+                        if let badge {
+                            Text(badge)
+                                .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(selected ? Palette.accent : Palette.muted)
+                                .padding(.horizontal, 5)
+                                .frame(height: 17)
+                                .background(selected ? Palette.panel : Palette.background,
+                                            in: RoundedRectangle(cornerRadius: 4))
+                        }
+                    }
                     Text(verbatim: detail)
                         .font(.system(size: 9.5))
                         .foregroundStyle(Palette.muted)
                         .lineLimit(1)
                 }
                 Spacer(minLength: 8)
-                Text(action)
-                    .font(.system(size: 9.5, weight: .medium))
-                    .foregroundStyle(selected ? Palette.ink : Palette.muted)
-                Image(systemName: "return").opacity(action.isEmpty ? 0 : 1)
-                    .font(.system(size: 8.5, weight: .semibold))
-                    .foregroundStyle(Palette.muted.opacity(selected ? 1 : 0.45))
-                    .frame(width: 22, height: 22)
+                if let trailingText {
+                    Text(trailingText)
+                        .font(.system(size: 11, weight: .medium, design: .monospaced))
+                        .foregroundStyle(selected ? Palette.ink : Palette.muted)
+                        .lineLimit(1)
+                } else if !actionLabel.isEmpty {
+                    Text(actionLabel)
+                        .font(.system(size: 9.5, weight: .medium))
+                        .foregroundStyle(selected ? Palette.ink : Palette.muted)
+                }
+                shortcutAccessory(rowIndex: rowIndex, selected: selected, showReturn: !actionLabel.isEmpty)
             }
-            .padding(.horizontal, 10)
-            .frame(height: rowHeight)
-            .background(selected ? Palette.accentSoft.opacity(0.8) : Palette.panel.opacity(0.72),
-                        in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .stroke(selected ? Palette.accent.opacity(0.35) : Palette.line.opacity(0.85))
-            }
-            .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+            .modifier(LauncherRowChrome(selected: selected, height: rowHeight))
         }
         .buttonStyle(.plain)
         .onHover { hovering in
             if hovering { selectedIndex = rowIndex }
         }
-        .accessibilityLabel([title, detail, action].joined(separator: " "))
+        .accessibilityLabel([title, detail, trailingText ?? actionLabel].joined(separator: " "))
     }
 
     private func entryRow(_ entry: LauncherEntry, index rowIndex: Int) -> some View {
@@ -426,7 +1076,7 @@ struct QuickToolView: View {
                     .resizable().scaledToFit()
                     .frame(width: 26, height: 26)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(entry.title)
+                    highlightedText(entry.title, matching: activeMode == nil ? trimmedQuery : "")
                         .font(.system(size: 11.5, weight: .semibold))
                         .lineLimit(1)
                     Text(entry.subtitle)
@@ -435,26 +1085,15 @@ struct QuickToolView: View {
                         .lineLimit(1).truncationMode(.middle)
                 }
                 Spacer(minLength: 8)
-                Text(entry.kind.title)
+                Text(L(entry.kind.title))
                     .font(.system(size: 8.5, weight: .semibold))
                     .foregroundStyle(Palette.muted)
                     .padding(.horizontal, 5)
                     .frame(height: 17)
                     .background(Palette.background, in: RoundedRectangle(cornerRadius: 4))
-                Image(systemName: "return")
-                    .font(.system(size: 8.5, weight: .semibold))
-                    .foregroundStyle(Palette.muted.opacity(selected ? 1 : 0.45))
-                    .frame(width: 22, height: 22)
+                shortcutAccessory(rowIndex: rowIndex, selected: selected, showReturn: true)
             }
-            .padding(.horizontal, 10)
-            .frame(height: rowHeight)
-            .background(selected ? Palette.accentSoft.opacity(0.8) : Palette.panel.opacity(0.72),
-                        in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .stroke(selected ? Palette.accent.opacity(0.35) : Palette.line.opacity(0.85))
-            }
-            .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+            .modifier(LauncherRowChrome(selected: selected, height: rowHeight))
         }
         .buttonStyle(.plain)
         .onHover { hovering in
@@ -484,7 +1123,7 @@ struct QuickToolView: View {
 
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 7) {
-                        Text(command.title)
+                        highlightedText(L(command.title), matching: activeMode == nil ? trimmedQuery : "")
                             .font(.system(size: 11.5, weight: .semibold))
                         Text(command.trigger)
                             .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
@@ -494,7 +1133,7 @@ struct QuickToolView: View {
                             .background(selected ? Palette.panel : Palette.background,
                                         in: RoundedRectangle(cornerRadius: 4))
                     }
-                    Text(command.detail)
+                    Text(commandSubtitle(for: command))
                         .font(.system(size: 9.5))
                         .foregroundStyle(Palette.muted)
                         .lineLimit(1)
@@ -504,15 +1143,15 @@ struct QuickToolView: View {
 
                 if let preview {
                     Text(preview)
-                        .font(.system(size: 11, weight: .medium, design: .monospaced))
+                        .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
                         .foregroundStyle(selected ? Palette.ink : Palette.muted)
                         .lineLimit(1)
                         .truncationMode(.middle)
-                        .frame(maxWidth: 250, alignment: .trailing)
+                        .frame(maxWidth: 240, alignment: .trailing)
                 } else if isTranslatingChinese, selected {
                     HStack(spacing: 5) {
                         ProgressView().controlSize(.mini)
-                        Text("翻译中").font(.system(size: 9.5))
+                        Text(L("翻译中")).font(.system(size: 9.5))
                     }
                     .foregroundStyle(Palette.muted)
                 } else if case .variable = command, argument(for: command).isEmpty {
@@ -526,22 +1165,24 @@ struct QuickToolView: View {
                         .foregroundStyle(Palette.muted)
                 }
 
-                Image(systemName: "return")
-                    .font(.system(size: 8.5, weight: .semibold))
-                    .foregroundStyle(Palette.muted.opacity(selected ? 1 : 0.45))
-                    .frame(width: 22, height: 22)
-                    .background(selected ? Palette.panel : Color.clear,
-                                in: RoundedRectangle(cornerRadius: 4))
+                if case .random(let type) = command {
+                    Button {
+                        generatedValues[type] = RandomDataGenerator.generate(type)
+                        inputFocused = true
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(Palette.muted)
+                            .frame(width: 20, height: 20)
+                            .background(Palette.background.opacity(0.8), in: RoundedRectangle(cornerRadius: 5))
+                    }
+                    .buttonStyle(.plain)
+                    .help(L("换一个"))
+                }
+
+                shortcutAccessory(rowIndex: rowIndex, selected: selected, showReturn: true)
             }
-            .padding(.horizontal, 10)
-            .frame(height: rowHeight)
-            .background(selected ? Palette.accentSoft.opacity(0.8) : Palette.panel.opacity(0.72),
-                        in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .stroke(selected ? Palette.accent.opacity(0.35) : Palette.line.opacity(0.85))
-            }
-            .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+            .modifier(LauncherRowChrome(selected: selected, height: rowHeight))
         }
         .buttonStyle(.plain)
         .onHover { hovering in
@@ -550,18 +1191,56 @@ struct QuickToolView: View {
         .accessibilityLabel("\(command.title)，快捷语 \(command.trigger)")
     }
 
+    private func commandSubtitle(for command: QuickLauncherCommand) -> String {
+        switch command {
+        case .variable:
+            return L(command.detail)
+        case .random:
+            return L(command.detail)
+        }
+    }
+
+    @ViewBuilder
+    private func shortcutAccessory(rowIndex: Int, selected: Bool, showReturn: Bool) -> some View {
+        HStack(spacing: 4) {
+            if rowIndex < 9 {
+                Text("⌘\(rowIndex + 1)")
+                    .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(selected ? Palette.accent : Palette.muted.opacity(0.75))
+                    .padding(.horizontal, 4)
+                    .frame(height: 18)
+                    .background(selected ? Palette.panel : Palette.background.opacity(0.7),
+                                in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+            }
+            if showReturn {
+                Image(systemName: "return")
+                    .font(.system(size: 8.5, weight: .semibold))
+                    .foregroundStyle(Palette.muted.opacity(selected ? 1 : 0.45))
+                    .frame(width: 20, height: 20)
+                    .background(selected ? Palette.panel : Color.clear,
+                                in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+            }
+        }
+    }
+
+    private func highlightedText(_ source: String, matching needle: String) -> Text {
+        let trimmed = needle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let range = source.range(of: trimmed, options: [.caseInsensitive, .diacriticInsensitive]) else {
+            return Text(source)
+        }
+        let prefix = String(source[..<range.lowerBound])
+        let match = String(source[range])
+        let suffix = String(source[range.upperBound...])
+        return Text(prefix) + Text(match).foregroundColor(Palette.accent) + Text(suffix)
+    }
+
     private func preview(for command: QuickLauncherCommand) -> String? {
         switch command {
         case .random(let type):
             return generatedValues[type]
-        case .variable(let style):
-            let value = argument(for: command)
-            guard !value.isEmpty else { return nil }
-            if ChineseEnglishGlossary.containsChinese(value) {
-                guard translatedChinese == value, !translatedEnglish.isEmpty else { return nil }
-                return VariableNameTransformer.convertEnglish(translatedEnglish, style: style)
-            }
-            return VariableNameTransformer.convertEnglish(value, style: style)
+        case .variable:
+            return variableName(for: command)
         }
     }
 
@@ -575,23 +1254,88 @@ struct QuickToolView: View {
                 onClose(true)
             }
         case .command(let command):
+            // A bare variable command (`xt`) waits for its argument instead of copying.
             if case .variable = command, argument(for: command).isEmpty {
                 query = "\(command.trigger) "
                 inputFocused = true
                 return
             }
             copyCommand(command)
+        case .custom(let action):
+            let value = output(for: action)
+            guard !value.isEmpty else { return }
+            if let error = onInsert(value) { errorMessage = error }
+            else { onClose(true) }
+        case .randomAllEntry:
+            enterMode(.randomAll)
+        case .builtin(let action):
+            runBuiltin(action)
+        case .codec(let decoding):
+            guard let request = effectiveCodecRequest else { return }
+            if request.input.isEmpty {
+                enterMode(.codec(request.mode))
+            } else if case .success(let value)? = codecResult(for: request, decoding: decoding) {
+                if let error = onInsert(value) { errorMessage = error }
+                else { onClose(true) }
+            }
+        case .color(_, let item):
+            if let error = onInsert(item.value) { errorMessage = error }
+            else { onClose(true) }
+        case .timestamp(_, _, let value):
+            if let error = onInsert(value) { errorMessage = error }
+            else { onClose(true) }
+        case .localIP(let item):
+            if let error = onInsert(item.address) { errorMessage = error }
+            else { onClose(true) }
+        }
+    }
+
+    private func runBuiltin(_ action: LauncherBuiltinAction) {
+        switch action {
         case .toolbox:
             model.showToolbox?()
             onClose(false)
-        case .codec(let decoding):
-            guard let request = LauncherCodecRequest(query) else { return }
-            if request.input.isEmpty {
-                query = (request.mode == .base64 ? "b64 " : "url ")
-                inputFocused = true
-            } else if case .success(let value)? = codecResult(for: request, decoding: decoding) {
-                if let error = onCopy(value) { errorMessage = error }
-                else { onClose(true) }
+        case .clipboard:
+            model.showClipboard?()
+            onClose(false)
+        case .quickActions:
+            model.showQuickActions?()
+            onClose(false)
+        case .textTranslate:
+            onClose(false)
+            model.startTextTranslation()
+        case .settings:
+            onClose(false)
+            model.openPreferences?()
+        case .regionCapture:
+            onClose(true)
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(70))
+                model.capture(translate: false)
+            }
+        case .captureTranslate:
+            onClose(true)
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(70))
+                model.capture(translate: true)
+            }
+        case .scrollCapture:
+            onClose(true)
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(70))
+                model.captureScrolling(.automatic)
+            }
+        case .recordMP4:
+            onClose(true)
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(70))
+                model.record(.video)
+            }
+        case .recordGIF:
+            onClose(true)
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(70))
+                model.record(.gif)
             }
         }
     }
@@ -599,7 +1343,7 @@ struct QuickToolView: View {
     private func copyCommand(_ command: QuickLauncherCommand) {
         let value = output(for: command)
         guard !value.isEmpty else { return }
-        if let error = onCopy(value) {
+        if let error = onInsert(value) {
             errorMessage = error
             return
         }
@@ -621,7 +1365,14 @@ struct QuickToolView: View {
         let lower = value.lowercased()
         // Keep the previous file results until the debounced search returns so
         // the panel does not collapse and re-expand on every keystroke.
-        guard value.count >= 2, LauncherCodecRequest(query) == nil, invocation == nil,
+        guard activeMode == nil,
+              value.count >= 2,
+              effectiveCodecRequest == nil,
+              LauncherColorPreview.parse(value) == nil,
+              LauncherTimestampPreview.parse(value) == nil,
+              !LocalNetworkInfo.matchesQuery(value),
+              !QuickLauncherCommand.isAllRandomKeyword(value),
+              invocation == nil,
               !value.hasPrefix("/"), lower != "json", lower != "工具箱" else {
             fileEntries = []
             return
@@ -637,6 +1388,28 @@ struct QuickToolView: View {
         }
     }
 
+    private func seedGeneratedValues() {
+        for type in RandomDataType.allCases where generatedValues[type] == nil {
+            generatedValues[type] = RandomDataGenerator.generate(type)
+        }
+        seedCustomValues()
+    }
+
+    private func seedCustomValues() {
+        for action in model.customQuickActions where customValues[action.id] == nil {
+            customValues[action.id] = model.renderQuickActionTemplate(action.template)
+        }
+    }
+
+    private func seedRandomValueIfNeeded(for command: QuickLauncherCommand?) {
+        guard case .random(let type) = command else { return }
+        if generatedValues[type] == nil {
+            generatedValues[type] = RandomDataGenerator.generate(type)
+        }
+    }
+
+    /// Chinese arguments go through the built-in glossary first and fall back
+    /// to the system translator when the glossary cannot cover the phrase.
     private func updateTranslation(for invocation: QuickLauncherInvocation?) {
         translationSerial += 1
         let serial = translationSerial
@@ -678,7 +1451,7 @@ struct QuickToolView: View {
                 do { try await Task.sleep(for: .seconds(20)) } catch { return }
                 guard serial == translationSerial, isTranslatingChinese else { return }
                 isTranslatingChinese = false
-                translationError = "中文翻译超时，请重新输入或稍后重试。"
+                translationError = L("中文翻译超时，请重新输入或稍后重试。")
             }
         }
     }
@@ -704,20 +1477,7 @@ struct QuickToolView: View {
             translatedEnglish = english
             translationError = nil
         } else {
-            translationError = "中文翻译失败：\(error ?? "未知错误")"
-        }
-    }
-
-    private func seedGeneratedValues() {
-        for type in RandomDataType.allCases where generatedValues[type] == nil {
-            generatedValues[type] = RandomDataGenerator.generate(type)
-        }
-    }
-
-    private func seedRandomValueIfNeeded(for command: QuickLauncherCommand?) {
-        guard case .random(let type) = command else { return }
-        if generatedValues[type] == nil {
-            generatedValues[type] = RandomDataGenerator.generate(type)
+            translationError = L("中文翻译失败：") + (error ?? L("未知错误"))
         }
     }
 
@@ -744,5 +1504,129 @@ private struct QuickTranslationBridge: View {
                     }
                 }
             }
+    }
+}
+
+private struct LauncherRowChrome: ViewModifier {
+    let selected: Bool
+    let height: CGFloat
+
+    func body(content: Content) -> some View {
+        content
+            .padding(.leading, 12)
+            .padding(.trailing, 10)
+            .frame(height: height)
+            .background(
+                selected ? Palette.accentSoft.opacity(0.85) : Palette.panel.opacity(0.72),
+                in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+            )
+            .overlay {
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .stroke(selected ? Palette.accent.opacity(0.38) : Palette.line.opacity(0.85))
+            }
+            .overlay(alignment: .leading) {
+                if selected {
+                    Capsule(style: .continuous)
+                        .fill(Palette.accent)
+                        .frame(width: 3, height: 20)
+                        .padding(.leading, 4)
+                }
+            }
+            .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+    }
+}
+
+/// Spotlight / uTools-style floating launcher panel: lets the user grab anywhere
+/// on the launcher bar (including empty space in the search field) to drag the
+/// window smoothly, while preserving native click-focus, button taps, and text
+/// selection over typed characters.
+final class QuickToolPanel: NSPanel {
+    var onEscape: (() -> Void)?
+    var onUserDragged: ((CGRect) -> Void)?
+
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+
+    override func cancelOperation(_ sender: Any?) {
+        onEscape?()
+    }
+
+    override func sendEvent(_ event: NSEvent) {
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        guard event.type == .leftMouseDown,
+              event.clickCount == 1,
+              flags.intersection([.command, .control, .option]).isEmpty,
+              !isPointOverTypedText(event) else {
+            super.sendEvent(event)
+            return
+        }
+
+        let startGlobal = ManualWindowDrag.globalLocation(of: event)
+        var drag = ManualWindowDrag()
+        var didStartDrag = false
+        defer {
+            if didStartDrag {
+                drag.end()
+                NSCursor.pop()
+            }
+        }
+
+        while let next = nextEvent(
+            matching: [.leftMouseDragged, .leftMouseUp],
+            until: .distantFuture,
+            inMode: .eventTracking,
+            dequeue: true
+        ) {
+            switch next.type {
+            case .leftMouseDragged:
+                let currentGlobal = ManualWindowDrag.globalLocation(of: next)
+                let distance = hypot(currentGlobal.x - startGlobal.x, currentGlobal.y - startGlobal.y)
+                if !didStartDrag && distance >= 3.5 {
+                    didStartDrag = true
+                    drag.begin(event, window: self)
+                    NSCursor.closedHand.push()
+                }
+                if didStartDrag {
+                    drag.drag(next, window: self, useVisibleFrame: true)
+                    onUserDragged?(frame)
+                }
+            case .leftMouseUp:
+                if didStartDrag {
+                    onUserDragged?(frame)
+                } else {
+                    NSApp.postEvent(next, atStart: true)
+                    super.sendEvent(event)
+                }
+                return
+            default:
+                break
+            }
+        }
+    }
+
+    private func isPointOverTypedText(_ event: NSEvent) -> Bool {
+        guard let content = contentView else { return false }
+        let pointInContent = content.convert(event.locationInWindow, from: nil)
+        guard let hit = content.hitTest(pointInContent) else { return false }
+        if let textView = hit as? NSTextView {
+            guard !textView.string.isEmpty,
+                  let layoutManager = textView.layoutManager,
+                  let textContainer = textView.textContainer else {
+                return false
+            }
+            layoutManager.ensureLayout(for: textContainer)
+            let used = layoutManager.usedRect(for: textContainer)
+            let local = textView.convert(event.locationInWindow, from: nil)
+            let origin = textView.textContainerOrigin
+            return local.x >= origin.x - 4 && local.x <= origin.x + used.maxX + 8
+        }
+        if let textField = hit as? NSTextField, textField.isEditable {
+            guard !textField.stringValue.isEmpty else { return false }
+            let font = textField.font ?? NSFont.systemFont(ofSize: 15, weight: .medium)
+            let textWidth = (textField.stringValue as NSString).size(withAttributes: [.font: font]).width
+            let local = textField.convert(event.locationInWindow, from: nil)
+            return local.x <= textWidth + 12
+        }
+        return false
     }
 }

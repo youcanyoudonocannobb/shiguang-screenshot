@@ -140,6 +140,22 @@ struct AutoOCRChecks {
             try await waitUntil { model.translationJob != nil }
             try require(model.sourceText == "Hello world" && model.translationJob?.text == "Hello world",
                         "Both explicit and automatic translation must wait for OCR")
+            // A failed attempt keeps its alert; the next request clears it so a
+            // successful retry never shows the old failure above the new result.
+            model.cancelTranslation()
+            model.errorMessage = "AI 翻译未完成：HTTP 403"
+            model.requestTranslation()
+            try require(model.errorMessage == nil,
+                        "Starting a translation must clear the previous failed attempt's alert")
+            try await waitUntil { model.translationJob != nil }
+            // Apple Translation reports through finishTranslation directly, which
+            // used to leave an earlier AI failure on screen next to the result.
+            model.errorMessage = "AI 翻译未完成：HTTP 403"
+            if let job = model.translationJob {
+                model.finishTranslation(job, text: "Hello world")
+            }
+            try require(model.errorMessage == nil && model.translatedText == "Hello world",
+                        "A successful translation must clear a stale failure alert")
         }
     }
 

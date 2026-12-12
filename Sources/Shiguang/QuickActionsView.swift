@@ -1,21 +1,43 @@
 import SwiftUI
 
+/// 快捷操作 panel: user-defined template actions plus the random test data
+/// cards. Every card has an explicit 复制 button; 刷新 only regenerates.
 struct QuickActionsView: View {
     @ObservedObject var model: AppModel
     let onCopyText: (String) -> Void
     let onClose: () -> Void
-    @StoredState private var variableInput = ""
     @StoredState private var generatedValues: [RandomDataType: String] = [:]
     @StoredState private var dataSearch = ""
+    @StoredState private var customValues: [UUID: String] = [:]
+    @StoredState private var editing: CustomQuickAction?
+    @StoredState private var isCreating = false
+    @StoredState private var editingVariable: CustomQuickActionVariable?
+    @StoredState private var isCreatingVariable = false
 
     var body: some View {
-        ScrollView {
+        ScrollView(showsIndicators: false) {
             VStack(alignment: .leading, spacing: 16) {
-                sectionTitle("变量命名", detail: "输入中文、英文或混合词组，实时转换")
-                variableNameCard
+                HStack(spacing: 12) {
+                    sectionTitle(L("自定义快捷操作"), detail: "用 ${变量} 拼模板，复制按钮直接取当前值")
+                    Spacer(minLength: 12)
+                    Button {
+                        editing = nil
+                        isCreating = true
+                    } label: {
+                        Label(L("新建"), systemImage: "plus")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .padding(.horizontal, 9)
+                            .frame(height: 28)
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.white)
+                    .background(Palette.accent, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                }
+                customActionsSection
+                variablesSection
 
                 HStack(spacing: 12) {
-                    sectionTitle("随机测试数据", detail: "点击卡片生成并复制，可在本地反复刷新")
+                    sectionTitle(L("随机测试数据"), detail: L("复制当前值，或点刷新换一个"))
                     Spacer(minLength: 12)
                     dataSearchField.frame(width: 224)
                 }
@@ -44,9 +66,35 @@ struct QuickActionsView: View {
         .background(Palette.background)
         .foregroundStyle(Palette.ink)
         .tint(Palette.accent)
-        .preferredColorScheme(.light)
+        .preferredColorScheme(model.appearanceMode.preferredColorScheme)
         .onAppear(perform: seedGeneratedValues)
+        .onChange(of: model.customQuickActions) { _, _ in seedCustomValues() }
         .onExitCommand(perform: onClose)
+        .sheet(isPresented: $isCreating) {
+            CustomQuickActionEditor(model: model, action: nil) { saved in
+                model.addCustomQuickAction(saved)
+                seedCustomValues()
+            }
+        }
+        .sheet(item: $editing) { action in
+            CustomQuickActionEditor(model: model, action: action) { saved in
+                model.updateCustomQuickAction(saved)
+                customValues[saved.id] = nil
+                seedCustomValues()
+            }
+        }
+        .sheet(isPresented: $isCreatingVariable) {
+            CustomVariableEditor(variable: nil) { saved in
+                model.addCustomQuickActionVariable(saved)
+            }
+        }
+        .sheet(item: $editingVariable) { variable in
+            CustomVariableEditor(variable: variable) { saved in
+                model.updateCustomQuickActionVariable(saved)
+                customValues = [:]
+                seedCustomValues()
+            }
+        }
     }
 
     private var filteredRandomTypes: [RandomDataType] {
@@ -79,143 +127,233 @@ struct QuickActionsView: View {
         }
         .padding(.horizontal, 10)
         .frame(height: 34)
-        .background(Palette.panel, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .background(Palette.inputBg, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(Palette.line))
     }
 
-    private var variableNameCard: some View {
-        let conversion = VariableNameTransformer.convert(
-            variableInput,
-            defaultStyle: model.variableNamingStyle
-        )
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                Image(systemName: "textformat.abc.dottedunderline")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(Palette.accent)
-                    .frame(width: 28, height: 28)
-                    .background(Palette.accentSoft, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                TextField("例如：xt user profile / 用户 名称", text: $variableInput)
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 12))
-                Menu {
-                    ForEach(VariableNamingStyle.allCases) { style in
-                        Button {
-                            model.variableNamingStyle = style
-                        } label: {
-                            if style == model.variableNamingStyle {
-                                Label("\(style.title) · \(style.shortcut)", systemImage: "checkmark")
-                            } else {
-                                Text("\(style.title) · \(style.shortcut)")
-                            }
-                        }
-                    }
-                } label: {
-                    HStack(spacing: 5) {
-                        Text(conversion.style.title)
-                        Text(conversion.style.shortcut)
-                            .font(.system(size: 9, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(Palette.muted)
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 8, weight: .bold))
-                            .foregroundStyle(Palette.muted)
-                    }
-                    .font(.system(size: 10.5, weight: .medium))
-                    .padding(.horizontal, 8)
-                    .frame(height: 28)
-                    .background(Palette.background, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).stroke(Palette.line))
-                }
-                .menuStyle(.borderlessButton)
-                .menuIndicator(.hidden)
-                .fixedSize()
+    @ViewBuilder
+    private var customActionsSection: some View {
+        if model.customQuickActions.isEmpty {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("还没有自定义快捷操作")
+                    .font(.system(size: 11.5, weight: .medium))
+                Text("例如：名称「测试账号」，快捷语「testuser」，内容「${姓名} ${手机号} ${邮箱}」。在启动台输入 testuser 回车即可复制。")
+                    .font(.system(size: 10))
+                    .foregroundStyle(Palette.muted)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-
-            HStack(spacing: 8) {
-                Text(conversion.value.isEmpty ? "转换结果会显示在这里" : conversion.value)
-                    .font(.system(size: 13, weight: conversion.value.isEmpty ? .regular : .medium,
-                                  design: .monospaced))
-                    .foregroundStyle(conversion.value.isEmpty ? Palette.muted : Palette.ink)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.75)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                Button {
-                    guard !conversion.value.isEmpty else { return }
-                    onCopyText(conversion.value)
-                } label: {
-                    Label("复制", systemImage: "doc.on.doc")
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .padding(.horizontal, 9)
-                        .frame(height: 27)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(12)
+            .background(Palette.panel, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(Palette.line))
+        } else {
+            // Full-width rows: a template can hold several values on one line.
+            VStack(spacing: 8) {
+                ForEach(model.customQuickActions) { action in
+                    customActionCard(action)
                 }
-                .buttonStyle(.plain)
-                .foregroundStyle(conversion.value.isEmpty ? Palette.muted : .white)
-                .background(conversion.value.isEmpty ? Palette.ink.opacity(0.06) : Palette.accent,
-                            in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                .disabled(conversion.value.isEmpty)
-            }
-            .padding(.horizontal, 10)
-            .frame(height: 38)
-            .background(Palette.background, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(Palette.line))
-
-            HStack(spacing: 6) {
-                Image(systemName: "bolt.fill")
-                    .font(.system(size: 8))
-                    .foregroundStyle(Palette.accent)
-                Text("命令前缀")
-                    .font(.system(size: 9.5, weight: .semibold))
-                ForEach(VariableNamingStyle.allCases) { style in
-                    Text("\(style.shortcut) \(style.title)")
-                        .font(.system(size: 9, design: .monospaced))
-                        .foregroundStyle(Palette.muted)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 3)
-                        .background(Palette.ink.opacity(0.045), in: Capsule())
-                }
-                Spacer(minLength: 0)
             }
         }
-        .padding(12)
-        .background(Palette.panel, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(Palette.line))
+    }
+
+    @ViewBuilder
+    private var variablesSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 12) {
+                sectionTitle("自定义变量", detail: "在模板里用 ${名称} 引用，所有快捷操作通用")
+                Spacer(minLength: 12)
+                Button {
+                    editingVariable = nil
+                    isCreatingVariable = true
+                } label: {
+                    Label("新增变量", systemImage: "plus")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .padding(.horizontal, 9)
+                        .frame(height: 28)
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(Palette.ink)
+                .background(Palette.controlBg, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).stroke(Palette.line))
+            }
+            if model.customQuickActionVariables.isEmpty {
+                Text("还没有自定义变量。例如：变量名「科室」，候选值「内科、外科、急诊科」，模板里写 ${科室}。")
+                    .font(.system(size: 10))
+                    .foregroundStyle(Palette.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                LazyVGrid(
+                    columns: [
+                        GridItem(.flexible(), spacing: 8),
+                        GridItem(.flexible(), spacing: 8)
+                    ],
+                    spacing: 8
+                ) {
+                    ForEach(model.customQuickActionVariables) { variable in
+                        variableCard(variable)
+                    }
+                }
+            }
+        }
+    }
+
+    private func variableCard(_ variable: CustomQuickActionVariable) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 7) {
+                Image(systemName: variable.kind == .regex ? "asterisk" : "list.bullet")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(Palette.accent)
+                    .frame(width: 24, height: 24)
+                    .background(Palette.accentSoft, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                Text(variable.normalizedName)
+                    .font(.system(size: 11, weight: .semibold))
+                    .lineLimit(1)
+                Text(variable.kind.title)
+                    .font(.system(size: 8.5, weight: .semibold))
+                    .foregroundStyle(Palette.muted)
+                    .padding(.horizontal, 5)
+                    .frame(height: 17)
+                    .background(Palette.ink.opacity(0.05), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                Spacer(minLength: 4)
+                iconButton("pencil", help: L("编辑")) { editingVariable = variable }
+                iconButton("trash", help: L("删除")) {
+                    model.removeCustomQuickActionVariable(id: variable.id)
+                    customValues = [:]
+                    seedCustomValues()
+                }
+            }
+            Text(variable.kind == .regex ? variable.normalizedPattern : variable.candidates.joined(separator: " · "))
+                .font(.system(size: 9.5, design: .monospaced))
+                .foregroundStyle(Palette.muted)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            Text(variable.generate() ?? "无法生成")
+                .font(.system(size: 10.5, design: .monospaced))
+                .foregroundStyle(Palette.ink)
+                .lineLimit(1)
+                .truncationMode(.middle)
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Palette.panel, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).stroke(Palette.line))
+    }
+
+    private func customActionCard(_ action: CustomQuickAction) -> some View {
+        let value = customValues[action.id] ?? model.renderQuickActionTemplate(action.template)
+        return VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 7) {
+                Image(systemName: "wand.and.stars")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(Palette.accent)
+                    .frame(width: 24, height: 24)
+                    .background(Palette.accentSoft, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                Text(action.normalizedTitle)
+                    .font(.system(size: 11, weight: .semibold))
+                    .lineLimit(1)
+                if !action.normalizedKeyword.isEmpty {
+                    Text(action.normalizedKeyword)
+                        .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(Palette.accent)
+                        .padding(.horizontal, 5)
+                        .frame(height: 17)
+                        .background(Palette.accentSoft, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                }
+                Spacer(minLength: 4)
+                iconButton("pencil", help: L("编辑")) { editing = action }
+                iconButton("trash", help: L("删除")) {
+                    model.removeCustomQuickAction(id: action.id)
+                    customValues[action.id] = nil
+                }
+            }
+            Text(value)
+                .font(.system(size: 10.5, design: .monospaced))
+                .foregroundStyle(Palette.ink)
+                .lineLimit(2)
+                .truncationMode(.middle)
+                .frame(maxWidth: .infinity, minHeight: 28, alignment: .leading)
+            HStack(spacing: 6) {
+                Text(action.normalizedTemplate)
+                    .font(.system(size: 9, design: .monospaced))
+                    .foregroundStyle(Palette.muted)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Spacer(minLength: 4)
+                iconButton("arrow.clockwise", help: L("重新生成")) {
+                    customValues[action.id] = model.renderQuickActionTemplate(action.template)
+                }
+                copyButton(value)
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Palette.panel, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).stroke(Palette.line))
     }
 
     private func randomDataCard(_ type: RandomDataType) -> some View {
+        let value = generatedValues[type]
+        return VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 7) {
+                Image(systemName: type.symbol)
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(Palette.accent)
+                    .frame(width: 24, height: 24)
+                    .background(Palette.accentSoft, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                Text(type.title)
+                    .font(.system(size: 11, weight: .semibold))
+                Spacer(minLength: 4)
+                iconButton("arrow.clockwise", help: "换一个\(type.title)") {
+                    generatedValues[type] = RandomDataGenerator.generate(type)
+                }
+            }
+            Text(value ?? "点击刷新生成")
+                .font(.system(size: 10.5, design: .monospaced))
+                .foregroundStyle(value == nil ? Palette.muted : Palette.ink)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            HStack(spacing: 6) {
+                Spacer(minLength: 0)
+                copyButton(value ?? "")
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Palette.panel, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).stroke(Palette.line))
+    }
+
+    private func copyButton(_ value: String) -> some View {
         Button {
-            let value = RandomDataGenerator.generate(type)
-            generatedValues[type] = value
+            guard !value.isEmpty else { return }
             onCopyText(value)
         } label: {
-            VStack(alignment: .leading, spacing: 7) {
-                HStack(spacing: 7) {
-                    Image(systemName: type.symbol)
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundStyle(Palette.accent)
-                        .frame(width: 24, height: 24)
-                        .background(Palette.accentSoft, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                    Text(type.title)
-                        .font(.system(size: 11, weight: .semibold))
-                    Spacer()
-                    Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundStyle(Palette.muted)
-                }
-                Text(generatedValues[type] ?? "点击生成并复制")
-                    .font(.system(size: 10.5, design: .monospaced))
-                    .foregroundStyle(generatedValues[type] == nil ? Palette.muted : Palette.ink)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .padding(10)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Palette.panel, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).stroke(Palette.line))
+            Label(L("复制"), systemImage: "doc.on.doc")
+                .font(.system(size: 10, weight: .semibold))
+                .padding(.horizontal, 8)
+                .frame(height: 24)
         }
         .buttonStyle(.plain)
-        .help("生成新的\(type.title)并复制")
-        .accessibilityLabel("生成并复制\(type.title)")
+        .foregroundStyle(value.isEmpty ? Palette.muted : .white)
+        .background(value.isEmpty ? Palette.ink.opacity(0.06) : Palette.accent,
+                    in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+        .disabled(value.isEmpty)
+        .help("复制当前值")
+        .accessibilityLabel("复制")
+    }
+
+    private func iconButton(_ symbol: String, help: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: 9.5, weight: .semibold))
+                .foregroundStyle(Palette.muted)
+                .frame(width: 22, height: 22)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(help)
+        .accessibilityLabel(help)
     }
 
     private func sectionTitle(_ title: String, detail: String) -> some View {
@@ -243,6 +381,14 @@ struct QuickActionsView: View {
             extra = ["ip", "ip地址", "randomip"]
         case .identityCard:
             extra = ["身份证号", "idcard", "identitycard", "randomidcard"]
+        case .bankCard:
+            extra = ["银行卡号", "bank", "bankcard", "yhk", "随机银行卡"]
+        case .company:
+            extra = ["公司名", "企业", "company", "corp", "gs", "随机公司"]
+        case .domain:
+            extra = ["域名", "domain", "site", "website", "wz", "随机网址"]
+        case .timestamp:
+            extra = ["ts", "timestamp", "unix", "sjc", "随机时间戳"]
         case .uuid:
             extra = ["guid", "随机uuid"]
         case .password:
@@ -252,9 +398,328 @@ struct QuickActionsView: View {
     }
 
     private func seedGeneratedValues() {
-        guard generatedValues.isEmpty else { return }
         for type in RandomDataType.allCases {
             generatedValues[type] = RandomDataGenerator.generate(type)
         }
+        seedCustomValues()
+    }
+
+    private func seedCustomValues() {
+        for action in model.customQuickActions where customValues[action.id] == nil {
+            customValues[action.id] = model.renderQuickActionTemplate(action.template)
+        }
+    }
+}
+
+/// Create or edit one custom quick action. Tapping a variable appends its
+/// `${名称}` placeholder to the template.
+struct CustomQuickActionEditor: View {
+    @ObservedObject var model: AppModel
+    let action: CustomQuickAction?
+    let onSave: (CustomQuickAction) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @StoredState private var title: String
+    @StoredState private var keyword: String
+    @StoredState private var template: String
+
+    init(model: AppModel, action: CustomQuickAction?,
+         onSave: @escaping (CustomQuickAction) -> Void) {
+        self.model = model
+        self.action = action
+        self.onSave = onSave
+        _title = StoredState(initialValue: action?.title ?? "")
+        _keyword = StoredState(initialValue: action?.keyword ?? "")
+        _template = StoredState(initialValue: action?.template ?? "")
+    }
+
+    private var draft: CustomQuickAction {
+        CustomQuickAction(id: action?.id ?? UUID(), title: title, keyword: keyword, template: template)
+    }
+
+    private var unknownVariables: [String] {
+        model.unknownQuickActionVariables(in: template)
+    }
+
+    private var preview: String {
+        model.renderQuickActionTemplate(template)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text(action == nil ? "新建快捷操作" : "编辑快捷操作")
+                .font(.system(size: 14, weight: .semibold))
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("名称").font(.system(size: 10.5, weight: .semibold))
+                TextField("例如：测试账号", text: $title)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 12))
+                    .padding(.horizontal, 10)
+                    .frame(height: 34)
+                    .background(Palette.inputBg, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(Palette.line))
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("快捷语（可选，启动台输入它即可触发）")
+                    .font(.system(size: 10.5, weight: .semibold))
+                TextField("例如：testuser", text: $keyword)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 12))
+                    .padding(.horizontal, 10)
+                    .frame(height: 34)
+                    .background(Palette.inputBg, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(Palette.line))
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("内容模板").font(.system(size: 10.5, weight: .semibold))
+                TextField("例如：${姓名} ${手机号} ${邮箱}", text: $template, axis: .vertical)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 12, design: .monospaced))
+                    .lineLimit(3...6)
+                    .padding(10)
+                    .background(Palette.inputBg, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(Palette.line))
+                if !unknownVariables.isEmpty {
+                    Text("未识别的变量：\(unknownVariables.joined(separator: "、"))")
+                        .font(.system(size: 10))
+                        .foregroundStyle(Palette.warning)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("点击插入变量").font(.system(size: 10.5, weight: .semibold))
+                ScrollView(showsIndicators: false) {
+                    LazyVGrid(
+                        columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 4),
+                        spacing: 6
+                    ) {
+                        ForEach(model.customQuickActionVariables) { variable in
+                            insertVariableButton(
+                                name: variable.normalizedName,
+                                symbol: variable.kind == .regex ? "asterisk" : "list.bullet",
+                                detail: "自定义变量 · \(variable.kind.title)",
+                                accented: true
+                            )
+                        }
+                        ForEach(QuickActionVariable.all) { variable in
+                            insertVariableButton(name: variable.name, symbol: variable.symbol,
+                                                 detail: variable.detail, accented: false)
+                        }
+                    }
+                }
+                .frame(height: 132)
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text("预览").font(.system(size: 10.5, weight: .semibold))
+                Text(template.isEmpty ? "输入模板后在这里预览" : preview)
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(template.isEmpty ? Palette.muted : Palette.ink)
+                    .lineLimit(2)
+                    .frame(maxWidth: .infinity, minHeight: 32, alignment: .leading)
+            }
+
+            HStack(spacing: 8) {
+                Spacer()
+                Button("取消") { dismiss() }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .padding(.horizontal, 12)
+                    .frame(height: 30)
+                    .background(Palette.controlBg, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                Button("保存") {
+                    onSave(draft)
+                    dismiss()
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 12)
+                .frame(height: 30)
+                .background(draft.isValid ? Palette.accent : Palette.ink.opacity(0.12),
+                            in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .disabled(!draft.isValid)
+            }
+        }
+        .padding(18)
+        .frame(width: 460)
+        .background(Palette.background)
+        .foregroundStyle(Palette.ink)
+        .tint(Palette.accent)
+    }
+
+    private func insertVariableButton(name: String, symbol: String,
+                                      detail: String, accented: Bool) -> some View {
+        Button {
+            template += "${\(name)}"
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: symbol)
+                    .font(.system(size: 9))
+                Text(name)
+                    .font(.system(size: 10, weight: .medium))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(accented ? Palette.accent : Palette.ink)
+            .frame(maxWidth: .infinity)
+            .frame(height: 26)
+            .background(accented ? Palette.accentSoft : Palette.controlBg,
+                        in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .stroke(accented ? Palette.accent.opacity(0.35) : Palette.line))
+        }
+        .buttonStyle(.plain)
+        .help(detail)
+    }
+}
+
+/// Create or edit one user-defined variable: either a candidate list or a
+/// regular expression the generator samples.
+struct CustomVariableEditor: View {
+    let variable: CustomQuickActionVariable?
+    let onSave: (CustomQuickActionVariable) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @StoredState private var name: String
+    @StoredState private var kind: CustomQuickActionVariable.Kind
+    @StoredState private var values: String
+    @StoredState private var pattern: String
+
+    init(variable: CustomQuickActionVariable?,
+         onSave: @escaping (CustomQuickActionVariable) -> Void) {
+        self.variable = variable
+        self.onSave = onSave
+        _name = StoredState(initialValue: variable?.name ?? "")
+        _kind = StoredState(initialValue: variable?.kind ?? .list)
+        _values = StoredState(initialValue: variable?.values ?? "")
+        _pattern = StoredState(initialValue: variable?.pattern ?? "")
+    }
+
+    private var draft: CustomQuickActionVariable {
+        CustomQuickActionVariable(id: variable?.id ?? UUID(), name: name, kind: kind,
+                                  values: values, pattern: pattern)
+    }
+
+    private var sample: String? { draft.generate() }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text(variable == nil ? "新增变量" : "编辑变量")
+                .font(.system(size: 14, weight: .semibold))
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("变量名").font(.system(size: 10.5, weight: .semibold))
+                TextField("例如：科室", text: $name)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 12))
+                    .padding(.horizontal, 10)
+                    .frame(height: 34)
+                    .background(Palette.inputBg, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(Palette.line))
+                if !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !draft.hasUsableName {
+                    Text("变量名不能包含空格、{}、/ 或 $，最长 24 个字符")
+                        .font(.system(size: 10))
+                        .foregroundStyle(Palette.warning)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("生成方式").font(.system(size: 10.5, weight: .semibold))
+                HStack(spacing: 4) {
+                    ForEach(CustomQuickActionVariable.Kind.allCases, id: \.self) { item in
+                        let selected = item == kind
+                        Button { kind = item } label: {
+                            Text(item.title)
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(selected ? .white : Palette.ink)
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 28)
+                                .background(selected ? Palette.ink : Color.clear,
+                                            in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(3)
+                .background(Palette.panel, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).stroke(Palette.line))
+            }
+
+            if kind == .list {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("候选值（每行一个，或用逗号分隔）")
+                        .font(.system(size: 10.5, weight: .semibold))
+                    TextField("内科\n外科\n急诊科", text: $values, axis: .vertical)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 12, design: .monospaced))
+                        .lineLimit(3...8)
+                        .padding(10)
+                        .background(Palette.inputBg, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(Palette.line))
+                    Text("共 \(draft.candidates.count) 个候选值")
+                        .font(.system(size: 10))
+                        .foregroundStyle(Palette.muted)
+                }
+            } else {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("正则表达式").font(.system(size: 10.5, weight: .semibold))
+                    TextField(#"例如：ZY-[0-9]{4}"#, text: $pattern)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 12, design: .monospaced))
+                        .padding(.horizontal, 10)
+                        .frame(height: 34)
+                        .background(Palette.inputBg, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(Palette.line))
+                    if !draft.normalizedPattern.isEmpty, RegexSampleGenerator.generate(draft.normalizedPattern) == nil {
+                        Text("这个正则暂不支持：仅支持字面量、字符类、分组、| 与 {n,m}、?、+、*")
+                            .font(.system(size: 10))
+                            .foregroundStyle(Palette.warning)
+                    }
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text("预览").font(.system(size: 10.5, weight: .semibold))
+                Text(sample ?? "填写后在这里预览")
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(sample == nil ? Palette.muted : Palette.ink)
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity, minHeight: 20, alignment: .leading)
+                if draft.hasUsableName {
+                    Text("在模板里写 \(draft.token)")
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(Palette.muted)
+                }
+            }
+
+            HStack(spacing: 8) {
+                Spacer()
+                Button("取消") { dismiss() }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .padding(.horizontal, 12)
+                    .frame(height: 30)
+                    .background(Palette.controlBg, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                Button("保存") {
+                    onSave(draft)
+                    dismiss()
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 12)
+                .frame(height: 30)
+                .background(draft.isValid ? Palette.accent : Palette.ink.opacity(0.12),
+                            in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .disabled(!draft.isValid)
+            }
+        }
+        .padding(18)
+        .frame(width: 420)
+        .background(Palette.background)
+        .foregroundStyle(Palette.ink)
+        .tint(Palette.accent)
     }
 }

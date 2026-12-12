@@ -15,6 +15,44 @@ enum ScrollCaptureMode: String, CaseIterable {
     var title: String { L(self == .automatic ? "自动长截图" : "手动长截图") }
 }
 
+enum AppAppearanceMode: String, Codable, CaseIterable, Identifiable {
+    case system
+    case light
+    case dark
+
+    var id: String { rawValue }
+
+    var titleKey: String {
+        switch self {
+        case .system: return "跟随系统"
+        case .light: return "明亮"
+        case .dark: return "暗黑"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .system: return "circle.lefthalf.filled"
+        case .light: return "sun.max"
+        case .dark: return "moon"
+        }
+    }
+
+    var nsAppearance: NSAppearance? {
+        switch self {
+        case .system: return nil
+        case .light: return NSAppearance(named: .aqua)
+        case .dark: return NSAppearance(named: .darkAqua)
+        }
+    }
+
+    static var stored: AppAppearanceMode {
+        AppAppearanceMode(
+            rawValue: UserDefaults.standard.string(forKey: "appearanceMode") ?? ""
+        ) ?? .system
+    }
+}
+
 enum MenuBarIconStyle: String, Codable, CaseIterable, Identifiable {
     case system
     case lake
@@ -425,17 +463,13 @@ enum ImageRenderer {
             case .text:
                 drawText(mark, at: first, imageSize: size, context: context)
             case .pen:
-                context.beginPath()
-                context.move(to: first)
-                for point in mark.points.dropFirst() { context.addLine(to: point.scaled(size)) }
+                Self.addFreehand(mark.points.map { $0.scaled(size) }, to: context)
                 context.strokePath()
             case .highlighter:
                 context.saveGState()
                 context.setAlpha(0.34)
                 context.setLineWidth(width * 3.8)
-                context.beginPath()
-                context.move(to: first)
-                for point in mark.points.dropFirst() { context.addLine(to: point.scaled(size)) }
+                Self.addFreehand(mark.points.map { $0.scaled(size) }, to: context)
                 context.strokePath()
                 context.restoreGState()
             case .arrow:
@@ -453,6 +487,21 @@ enum ImageRenderer {
         }
         guard let output = context.makeImage() else { return image }
         return NSImage(cgImage: output, size: size)
+    }
+
+    /// A freehand stroke: consecutive midpoints joined by curves through the
+    /// sampled points, so a hand-drawn line has no corners. The caller sets
+    /// the stroke color and width, then strokes the path.
+    static func addFreehand(_ points: [CGPoint], to context: CGContext) {
+        context.beginPath()
+        guard let first = points.first, let last = points.last else { return }
+        context.move(to: first)
+        for (point, next) in zip(points.dropFirst(), points.dropFirst(2)) {
+            context.addQuadCurve(to: CGPoint(x: (point.x + next.x) / 2, y: (point.y + next.y) / 2),
+                                 control: point)
+        }
+        // A single point is a zero-length line, which the round cap draws as a dot.
+        context.addLine(to: last)
     }
 
     private static func drawNumber(_ text: String, at point: CGPoint, color: CGColor,
@@ -507,35 +556,39 @@ enum ImageRenderer {
         context.clip(to: CGRect(origin: .zero, size: imageSize))
         NSGraphicsContext.saveGraphicsState()
         NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: true)
-        let foreground = NSColor(hex: mark.colorHex)
-        let font = NSFont.systemFont(ofSize: max(8, (mark.fontSize ?? 0.035) * imageSize.height),
-                                    weight: .semibold)
-        var attributes: [NSAttributedString.Key: Any] = [
-            .font: font,
-            .foregroundColor: foreground
-        ]
         let presentation = mark.textPresentation ?? .plain
-        if presentation == .outlined {
-            let rgb = foreground.usingColorSpace(.sRGB) ?? foreground
-            let luminance = 0.2126 * rgb.redComponent + 0.7152 * rgb.greenComponent + 0.0722 * rgb.blueComponent
-            attributes[.strokeColor] = luminance > 0.72 ? NSColor.black : NSColor.white
-            attributes[.strokeWidth] = -3.2
-        }
+        let foreground = NSColor(hex: mark.colorHex)
+        let font = AnnotationTextStyle.font(
+            size: max(8, (mark.fontSize ?? 0.035) * imageSize.height))
+        var attributes = AnnotationTextStyle.attributes(
+            font: font, color: foreground, presentation: presentation)
         let value = text as NSString
+        let maxWidth = max(40, imageSize.width - point.x - 4)
+        let measuredBounds = value.boundingRect(
+            with: NSSize(width: maxWidth, height: .greatestFiniteMagnitude),
+            options: [.usesLineFragmentOrigin, .usesFontLeading],
+            attributes: attributes
+        )
+        let textSize = CGSize(width: ceil(measuredBounds.width), height: ceil(measuredBounds.height))
         if presentation == .highlighted {
-            let textSize = value.size(withAttributes: attributes)
             let padding = max(3, font.pointSize * 0.2)
+            let radius = AnnotationTextStyle.plateCornerRadius(for: font.pointSize)
             let box = CGRect(x: point.x - padding, y: point.y - padding * 0.55,
                              width: textSize.width + padding * 2,
                              height: textSize.height + padding * 1.1)
             foreground.withAlphaComponent(0.2).setFill()
-            NSBezierPath(roundedRect: box, xRadius: padding * 0.7, yRadius: padding * 0.7).fill()
+            NSBezierPath(roundedRect: box, xRadius: radius, yRadius: radius).fill()
             foreground.withAlphaComponent(0.34).setStroke()
-            let border = NSBezierPath(roundedRect: box, xRadius: padding * 0.7, yRadius: padding * 0.7)
+            let border = NSBezierPath(roundedRect: box, xRadius: radius, yRadius: radius)
             border.lineWidth = max(0.7, font.pointSize * 0.035)
             border.stroke()
+            attributes[.foregroundColor] = AnnotationTextStyle.inkColor(for: foreground)
         }
-        value.draw(at: point, withAttributes: attributes)
+        let drawRect = CGRect(
+            origin: point,
+            size: CGSize(width: max(maxWidth, textSize.width + 2), height: textSize.height + 4)
+        )
+        value.draw(with: drawRect, options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: attributes)
         NSGraphicsContext.restoreGraphicsState()
         context.restoreGState()
     }

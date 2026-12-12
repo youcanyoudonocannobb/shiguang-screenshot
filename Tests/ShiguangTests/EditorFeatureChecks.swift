@@ -57,10 +57,10 @@ private func requestBodyData(_ request: URLRequest) -> Data {
 /// A mouse event at a point in a flipped view that is not in a window.
 @MainActor
 private func mouseEvent(_ type: NSEvent.EventType, at viewPoint: CGPoint, in view: NSView,
-                        clickCount: Int = 1) -> NSEvent {
+                        clickCount: Int = 1, modifiers: NSEvent.ModifierFlags = []) -> NSEvent {
     NSEvent.mouseEvent(with: type,
                        location: CGPoint(x: viewPoint.x, y: view.bounds.height - viewPoint.y),
-                       modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                       modifierFlags: modifiers, timestamp: ProcessInfo.processInfo.systemUptime,
                        windowNumber: 0, context: nil, eventNumber: 0,
                        clickCount: clickCount, pressure: 1)!
 }
@@ -476,10 +476,10 @@ struct EditorFeatureChecks {
         configure()
         click(CGPoint(x: 105, y: 103))
         canvas.mouseDown(with: mouseEvent(.leftMouseDown, at: CGPoint(x: 105, y: 103), in: canvas, clickCount: 2))
-        let field = try requireValue(canvas.subviews.compactMap { $0 as? NSTextField }.first,
+        let field = try requireValue(canvas.subviews.compactMap { $0 as? NSTextView }.first,
                                      "Double-clicking text must reopen it for editing")
-        try require(field.stringValue == "Before", "The edit field must start with the current text")
-        field.stringValue = "After"
+        try require(field.string == "Before", "The edit field must start with the current text")
+        field.string = "After"
         canvas.commitPendingText()
         let edited = try requireValue(updates.last, "Committing edited text must update the mark")
         try require(edited.id == text.id && edited.text == "After" && edited.fontSize == text.fontSize &&
@@ -547,6 +547,94 @@ struct EditorFeatureChecks {
                     "The eyedropper must return to the tool it was opened from")
     }
 
+    /// A size typed into the toolbar reaches the mark it was typed for. The
+    /// click that ends the typing used to deselect that mark, or select
+    /// another, before SwiftUI committed the value. The canvas is the 320x240
+    /// fixture whose 200x100 image is drawn at (12, 46, 296, 148).
+    static func typedSizeAppliesBeforeCanvasClick() async throws {
+        let suite = "Shiguang.TypedSizeChecks.\(UUID())"
+        let defaults = UserDefaults(suiteName: suite)!
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { defaults.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: folder) }
+        defaults.set(false, forKey: "autoOCR.v2")
+        let model = AppModel(historyDirectory: folder, preferences: defaults)
+        let image = sample()
+        model.acceptImage(image, title: "Typed size", inlineRect: CGRect(x: 0, y: 0, width: 200, height: 100))
+        func width(_ points: Double) -> Double {
+            AnnotationSizeMetrics.fraction(points: points, imageSize: image.size)
+        }
+        let ellipse = Mark(tool: .ellipse, points: [UnitPoint(x: 0.05, y: 0.2), UnitPoint(x: 0.3, y: 0.7)],
+                           colorHex: "E45F3C", lineWidth: width(3))
+        let box = Mark(tool: .rectangle, points: [UnitPoint(x: 0.6, y: 0.2), UnitPoint(x: 0.9, y: 0.7)],
+                       colorHex: "E45F3C", lineWidth: width(5))
+        model.addMark(ellipse)
+        model.addMark(box)
+        model.tool = .ellipse
+        let canvas = NativeImageCanvas(frame: NSRect(x: 0, y: 0, width: 320, height: 240))
+        canvas.bindAnnotationEditing(to: model)
+        let resetID = UUID()
+        // Configures from the model, as both editor hosts do.
+        func configure() {
+            canvas.configure(image: image, marks: model.marks, tool: model.tool, color: model.markColor,
+                             zoom: 1, resetID: resetID, movesWindow: false, enabled: true,
+                             filledShapes: model.fillShapes, lineWidthPoints: model.markLineWidthPoints,
+                             numberSizePoints: model.numberSizePoints,
+                             arrowDoubleHeaded: model.arrowDoubleHeaded, textFontSize: model.textFontSize,
+                             textPresentation: model.textPresentation, maskStyle: model.maskStyle,
+                             maskSizePoints: model.maskSizePoints)
+        }
+        func click(_ point: CGPoint) {
+            canvas.mouseDown(with: mouseEvent(.leftMouseDown, at: point, in: canvas))
+            canvas.mouseUp(with: mouseEvent(.leftMouseUp, at: point, in: canvas))
+        }
+        func mark(_ id: UUID) -> Mark? { model.marks.first { $0.id == id } }
+        let onEllipse = CGPoint(x: 64, y: 113), onBox = CGPoint(x: 234, y: 113)
+        let emptySpot = CGPoint(x: 145, y: 180)
+        let field = UUID()
+        var commits = 0
+
+        configure()
+        click(onEllipse)
+        configure()
+        try require(model.markLineWidthPoints == 3, "Selecting the ellipse must show its size")
+        // 12 is typed; SwiftUI would commit it only after the click is handled.
+        model.setPendingToolbarEdit({ commits += 1; model.markLineWidthPoints = 12 }, for: field)
+        click(emptySpot)
+        try require(commits == 1 && mark(ellipse.id)?.lineWidth == width(12),
+                    "A size typed for the selected mark must apply when a click on the canvas ends the typing")
+        model.finishPendingToolbarEdits()
+        try require(commits == 1, "A typed size must be committed only once")
+        configure()
+        try await Task.sleep(for: .milliseconds(50))
+        try require(mark(ellipse.id)?.lineWidth == width(12) && mark(box.id) == box && model.marks.count == 2,
+                    "The configure pass after the click must not restyle again, or restyle other marks")
+        model.undo()
+        try require(mark(ellipse.id)?.lineWidth == width(3), "Applying a typed size must be one undoable step")
+        configure()
+
+        click(onEllipse)
+        configure()
+        model.setPendingToolbarEdit({ model.markLineWidthPoints = 9 }, for: field)
+        click(onBox)
+        try require(mark(ellipse.id)?.lineWidth == width(9) && mark(box.id) == box,
+                    "A size typed for one mark must not move to the mark clicked next")
+        try require(model.markLineWidthPoints == 5 && model.tool == .rectangle,
+                    "The toolbar must then show the newly selected mark")
+        configure()
+        try await Task.sleep(for: .milliseconds(50))
+        try require(mark(ellipse.id)?.lineWidth == width(9) && mark(box.id) == box,
+                    "Showing the next mark's style must not rewrite either mark")
+
+        // A value committed just before the click, whose configure pass has
+        // not run yet, also stays with the mark it was meant for.
+        click(onEllipse)
+        configure()
+        model.markLineWidthPoints = 7
+        click(emptySpot)
+        try require(mark(ellipse.id)?.lineWidth == width(7) && mark(box.id) == box,
+                    "A committed size must reach the selected mark before a click deselects it")
+    }
+
     /// Hovering a mark that a click would pick up shows an edit pointer, so
     /// it is clear the mark can be edited. The canvas is the 320x240 fixture
     /// whose 200x100 image is drawn at (12, 46, 296, 148).
@@ -570,6 +658,8 @@ struct EditorFeatureChecks {
         }
 
         configure(.pointer)
+        try require(canvas.cursor(for: .tool) == NSCursor.openHand,
+                    "The pointer tool must also show the open hand")
         let expected: [(CGPoint, NativeImageCanvas.PointerTarget, String)] = [
             (CGPoint(x: 290, y: 60), .tool, "empty canvas"),
             (CGPoint(x: 145, y: 105), .mark, "the middle of an arrow"),
@@ -584,8 +674,8 @@ struct EditorFeatureChecks {
             let shown = canvas.pointerTarget(at: point)
             try require(shown == target, "Hovering \(place) must show \(target), not \(shown)")
         }
-        try require(canvas.cursor(for: .mark) === NativeImageCanvas.moveCursor,
-                    "Editable marks must show the move pointer")
+        try require(canvas.cursor(for: .mark) == NSCursor.openHand,
+                    "Editable marks must show the open-hand pointer")
 
         // Lines follow their angle in 45° steps; view coordinates are flipped.
         let compass: [(CGPoint, NSCursor.FrameResizePosition)] = [
@@ -627,31 +717,70 @@ struct EditorFeatureChecks {
         try require(canvas.pointerTarget(at: CGPoint(x: 145, y: 105)) == .tool,
                     "A busy canvas must not offer to edit marks")
 
-        // The custom pointer must actually draw: black arrows, white outline.
-        let cursor = NativeImageCanvas.moveCursor
-        try require(cursor.image.size == NSSize(width: 28, height: 28) &&
-                    cursor.hotSpot == NSPoint(x: 14, y: 14),
-                    "The move pointer's hot spot must be its center")
-        let bitmap = try requireValue(
-            NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 56, pixelsHigh: 56, bitsPerSample: 8,
-                             samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
-                             colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0),
-            "A bitmap for the move pointer")
-        bitmap.size = cursor.image.size
-        NSGraphicsContext.saveGraphicsState()
-        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: bitmap)
-        cursor.image.draw(in: NSRect(origin: .zero, size: cursor.image.size))
-        NSGraphicsContext.restoreGraphicsState()
-        func pixel(_ x: Int, _ y: Int) -> (white: CGFloat, alpha: CGFloat) {
-            let color = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB) ?? .clear
-            return (color.redComponent, color.alphaComponent)
+    }
+
+    /// The pen and the highlighter draw through what is already there.
+    /// Pausing between strokes used to turn the next press into a drag of
+    /// the stroke just drawn, so the pen could only move marks; holding ⌘
+    /// picks an existing mark up instead.
+    static func freehandToolsDrawOverExistingMarks() async throws {
+        let canvas = NativeImageCanvas(frame: NSRect(x: 0, y: 0, width: 320, height: 240))
+        let image = sample()
+        let resetID = UUID()
+        let stroke = Mark(tool: .pen,
+                          points: [UnitPoint(x: 0.2, y: 0.2), UnitPoint(x: 0.5, y: 0.5)],
+                          colorHex: "E45F3C")
+        var created: [Mark] = []
+        var moved: [Mark] = []
+        canvas.onMark = { created.append($0) }
+        canvas.onUpdateMark = { moved.append($0) }
+        func configure(_ tool: MarkTool) {
+            canvas.configure(image: image, marks: [stroke], tool: tool, color: "E45F3C", zoom: 1,
+                             resetID: resetID, movesWindow: false, enabled: true)
         }
-        // 2x pixels: the shafts cross at the center, and the right shaft's
-        // white outline runs 0.75-2 pt above its middle.
-        let middle = pixel(28, 28), outline = pixel(34, 25), outside = pixel(2, 2)
-        try require(middle.alpha > 0.9 && middle.white < 0.2 && outline.alpha > 0.9 && outline.white > 0.8 &&
-                    outside.alpha < 0.05,
-                    "The move pointer must draw black arrows with a white outline (got \(middle), \(outline), \(outside))")
+        // The middle of the existing stroke, in view points.
+        let onStroke = CGPoint(x: 12 + 0.35 * 296, y: 46 + 0.35 * 148)
+        let away = CGPoint(x: onStroke.x + 40, y: onStroke.y + 30)
+
+        for tool in [MarkTool.pen, .highlighter] {
+            created = []
+            moved = []
+            configure(tool)
+            try require(canvas.pointerTarget(at: onStroke) == .tool,
+                        "\(tool) must show the drawing pointer over an existing stroke")
+            // A stroke starting on top of the old one, then paused, then
+            // starting again from the same place: both must draw.
+            canvas.mouseDown(with: mouseEvent(.leftMouseDown, at: onStroke, in: canvas))
+            canvas.mouseDragged(with: mouseEvent(.leftMouseDragged, at: away, in: canvas))
+            canvas.mouseUp(with: mouseEvent(.leftMouseUp, at: away, in: canvas))
+            canvas.mouseDown(with: mouseEvent(.leftMouseDown, at: onStroke, in: canvas))
+            canvas.mouseDragged(with: mouseEvent(.leftMouseDragged, at: away, in: canvas))
+            canvas.mouseUp(with: mouseEvent(.leftMouseUp, at: away, in: canvas))
+            try require(created.count == 2 && created.allSatisfy { $0.tool == tool },
+                        "\(tool) must draw a new stroke over an existing one (got \(created.count))")
+            try require(moved.isEmpty,
+                        "\(tool) must not drag the stroke it starts on (moved \(moved.count) times)")
+        }
+
+        // ⌘ still picks the stroke up, for moving it.
+        created = []
+        moved = []
+        configure(.pen)
+        try require(canvas.pointerTarget(at: onStroke, modifiers: .command) == .mark,
+                    "⌘ over a stroke must offer to move it")
+        canvas.mouseDown(with: mouseEvent(.leftMouseDown, at: onStroke, in: canvas, modifiers: .command))
+        canvas.mouseDragged(with: mouseEvent(.leftMouseDragged, at: away, in: canvas, modifiers: .command))
+        canvas.mouseUp(with: mouseEvent(.leftMouseUp, at: away, in: canvas, modifiers: .command))
+        try require(created.isEmpty && moved.count == 1 && moved[0].id == stroke.id,
+                    "⌘-dragging a stroke must move it without drawing a new one")
+
+        // Shape tools keep grabbing marks, so a drawn box can be adjusted
+        // right away.
+        created = []
+        moved = []
+        configure(.arrow)
+        try require(canvas.pointerTarget(at: onStroke) == .mark,
+                    "Shape tools must still pick existing marks up")
     }
 
     /// The eyedropper must sample the pixel under the pointer.
@@ -700,9 +829,9 @@ struct EditorFeatureChecks {
         let point = CGPoint(x: 100, y: 120)
         canvas.mouseDown(with: mouseEvent(.leftMouseDown, at: point, in: canvas))
         canvas.mouseUp(with: mouseEvent(.leftMouseUp, at: point, in: canvas))
-        let field = try requireValue(canvas.subviews.compactMap { $0 as? NSTextField }.first,
-                                     "The text tool must open a text field")
-        field.stringValue = "Size"
+        let field = try requireValue(canvas.subviews.compactMap { $0 as? NSTextView }.first,
+                                     "The text tool must open a text editor")
+        field.string = "Size"
         canvas.commitPendingText()
         let mark = try requireValue(created, "Committing text must add a text mark")
         let fraction = try requireValue(mark.fontSize, "Text marks must store their size")
@@ -769,27 +898,331 @@ struct EditorFeatureChecks {
                     "No number key may select a tool that is not shown in the toolbar")
     }
 
-    /// The text box starts at its placeholder's width and grows while
-    /// typing, instead of opening as a fixed 360 pt box.
+    /// The text editor starts at its placeholder's width, grows while
+    /// typing, and (as in Kitty Tools) is WYSIWYG, moved by ⌘-drag from
+    /// anywhere inside it and committed by a click outside.
     static func textFieldGrowsWithContent() async throws {
         // A 224 x 124 canvas shows the 200 x 100 sample at 1:1 (12 pt inset).
         let canvas = NativeImageCanvas(frame: NSRect(x: 0, y: 0, width: 224, height: 124))
+        var created: [Mark] = []
+        var edits: [Mark] = []
+        var marks: [Mark] = []
+        canvas.onMark = { created.append($0); marks.append($0) }
+        canvas.onUpdateMark = { update in
+            edits.append(update)
+            marks = marks.map { $0.id == update.id ? update : $0 }
+        }
+        let resetID = UUID()
         canvas.configure(image: sample(), marks: [], tool: .text, color: "111111", zoom: 1,
-                         resetID: UUID(), movesWindow: false, enabled: true)
+                         resetID: resetID, movesWindow: false, enabled: true)
         let point = CGPoint(x: 20, y: 20)
         canvas.mouseDown(with: mouseEvent(.leftMouseDown, at: point, in: canvas))
         canvas.mouseUp(with: mouseEvent(.leftMouseUp, at: point, in: canvas))
-        let field = try requireValue(canvas.subviews.compactMap { $0 as? NSTextField }.first,
-                                     "Clicking with the text tool must open a text field")
+        let field = try requireValue(canvas.subviews.compactMap { $0 as? NSTextView }.first,
+                                     "Clicking with the text tool must open a text editor")
+        // The editor only reports typing, caret moves and Esc/Return when it
+        // has a delegate: without it the box never grows in the real app.
+        try require(field.delegate === canvas,
+                    "The open text editor must report back to the canvas (delegate not set)")
         let empty = field.frame.width
         let available = canvas.bounds.maxX - field.frame.minX
         try require(empty > 40 && empty < available - 40,
                     "An empty text box must fit its placeholder, not fill the canvas (\(empty) of \(available))")
-        field.stringValue = String(repeating: "Wide label ", count: 4)
-        canvas.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: field))
-        try require(field.frame.width > empty && field.frame.width <= available,
+        try require(field.font == AnnotationTextStyle.font(size: field.font?.pointSize ?? 20),
+                    "The text being typed must use the same rounded font as the committed mark")
+        try require(field.isAutomaticQuoteSubstitutionEnabled == false &&
+                    field.isAutomaticTextReplacementEnabled == false,
+                    "The annotation editor must not rewrite what the user types")
+
+        field.string = String(repeating: "Wide label ", count: 4)
+        canvas.textDidChange(Notification(name: NSText.didChangeNotification, object: field))
+        try require(field.frame.width > empty && field.frame.width <= available + 0.01,
                     "The text box must grow with its text up to the canvas edge")
+
+        field.string = "第一行"
+        canvas.textDidChange(Notification(name: NSText.didChangeNotification, object: field))
+        let singleLineHeight = field.frame.height
+        field.string = "第一行\n第二行"
+        canvas.textDidChange(Notification(name: NSText.didChangeNotification, object: field))
+        let multilineHeight = field.frame.height
+        try require(multilineHeight > singleLineHeight,
+                    "A second line must grow the text box vertically (one: \(singleLineHeight), two: \(multilineHeight))")
+
+        // ⌘-drag from inside the text moves the whole note; no border to
+        // aim at. The text view is the subview under the pointer, so it gets
+        // the mouse the way AppKit delivers it (the canvas is not in a
+        // window here, so hit testing is done by hand).
+        let beforeCommandDrag = field.frame
+        let inside = CGPoint(x: beforeCommandDrag.midX, y: beforeCommandDrag.midY)
+        func dragEvent(_ type: NSEvent.EventType, _ point: CGPoint) -> NSEvent {
+            mouseEvent(type, at: point, in: canvas, modifiers: .command)
+        }
+        field.mouseDown(with: dragEvent(.leftMouseDown, inside))
+        field.mouseDragged(with: dragEvent(.leftMouseDragged, CGPoint(x: inside.x + 25, y: inside.y + 10)))
+        field.mouseUp(with: dragEvent(.leftMouseUp, CGPoint(x: inside.x + 25, y: inside.y + 10)))
+        try require(canvas.subviews.contains(field) && field.string == "第一行\n第二行",
+                    "Command-dragging inside the text box must keep it open with its text")
+        let moved = field.frame
+        try require(abs(moved.minX - beforeCommandDrag.minX - 25) < 0.01 &&
+                    abs(moved.minY - beforeCommandDrag.minY - 10) < 0.01,
+                    "Command-dragging inside the box must move the whole note")
+
+        // A click outside commits what was typed.
+        canvas.mouseDown(with: mouseEvent(.leftMouseDown, at: CGPoint(x: 180, y: 110), in: canvas))
+        canvas.mouseUp(with: mouseEvent(.leftMouseUp, at: CGPoint(x: 180, y: 110), in: canvas))
+        try require(!canvas.subviews.contains(field) && created.count == 1,
+                    "Clicking outside the text must commit it")
+        // ...and that same click must not start another note: with the text
+        // tool still selected the next box would pop up right under the
+        // pointer the moment the first one lost focus.
+        try require(canvas.subviews.compactMap { $0 as? NSTextView }.isEmpty,
+                    "The click that commits text must not open a new text box")
+        canvas.mouseDown(with: mouseEvent(.leftMouseDown, at: CGPoint(x: 180, y: 110), in: canvas))
+        canvas.mouseUp(with: mouseEvent(.leftMouseUp, at: CGPoint(x: 180, y: 110), in: canvas))
+        try require(canvas.subviews.compactMap { $0 as? NSTextView }.count == 1,
+                    "A later click with the text tool must still open a text box")
         canvas.commitPendingText()
+        let mark = try requireValue(created.last, "Committing dragged multiline text must create a mark")
+        let inset = AnnotationTextStyle.editingInset(for: .plain)
+        let expected = UnitPoint(x: (moved.minX + inset.width - 12) / 200,
+                                 y: (moved.minY + inset.height - 12) / 100)
+        try require(mark.text == "第一行\n第二行" && mark.points.first == expected,
+                    "The committed text must retain both lines and its dragged position")
+
+        // Double-clicking the committed text reopens it in place, keeping its
+        // id. The model hands the new mark back through configure, as the
+        // SwiftUI/AppKit hosts do.
+        canvas.configure(image: sample(), marks: marks, tool: .pointer, color: "111111", zoom: 1,
+                         resetID: resetID, movesWindow: false, enabled: true)
+        let origin = imagePointInView(mark.points[0], canvas: canvas, imageSize: CGSize(width: 200, height: 100))
+        canvas.mouseDown(with: mouseEvent(.leftMouseDown, at: origin, in: canvas, clickCount: 2))
+        let reopened = try requireValue(canvas.subviews.compactMap { $0 as? NSTextView }.first,
+                                        "Double-clicking a text mark must reopen it for editing")
+        try require(reopened.string == "第一行\n第二行",
+                    "Reopened text must show the committed content, got \(reopened.string.debugDescription) at \(origin) in \(mark.points[0])")
+
+        // Esc commits (instead of discarding) the text being edited.
+        let editor = reopened
+        editor.string = "改过的文字"
+        canvas.textDidChange(Notification(name: NSText.didChangeNotification, object: editor))
+        _ = canvas.textView(editor, doCommandBy: #selector(NSResponder.cancelOperation(_:)))
+        try require(!canvas.subviews.contains(editor) && edits.last?.text == "改过的文字" &&
+                    edits.last?.id == mark.id,
+                    "Esc must commit the edited text to the same mark")
+
+        let rendered = try requireValue(
+            NSBitmapImageRep(data: ImageRenderer.render(sample(), marks: [edits.last!]).pngData!),
+            "A bitmap for the edited annotation")
+        let textOrigin = CGPoint(x: 12 + edits.last!.points[0].x * 200, y: 12 + edits.last!.points[0].y * 100)
+        var ink = 0
+        for x in max(0, Int(textOrigin.x) - 2)..<min(200, Int(textOrigin.x) + 90) {
+            for y in max(0, Int(textOrigin.y))..<min(100, Int(textOrigin.y) + 28) {
+                let color = rendered.colorAt(x: x, y: y)!.usingColorSpace(.deviceRGB)!
+                if color.redComponent < 0.5 { ink += 1 }
+            }
+        }
+        try require(ink > 10, "The edited text must be rendered into the image")
+
+        // The editor and the renderer share one style, so the committed mark
+        // looks exactly like the text the user was typing.
+        let plain = AnnotationTextStyle.attributes(font: AnnotationTextStyle.font(size: 20),
+                                                    color: NSColor(hex: "111111"), presentation: .plain)
+        try require(plain[.foregroundColor] as? NSColor == NSColor(hex: "111111") && plain[.shadow] != nil,
+                    "Plain text must keep its color and drop shadow in the editor and the export")
+        let plate = AnnotationTextStyle.attributes(font: AnnotationTextStyle.font(size: 20),
+                                                   color: NSColor(hex: "FFCC00"), presentation: .highlighted)
+        try require(plate[.foregroundColor] as? NSColor == NSColor.black && plate[.shadow] == nil,
+                    "Plate text must switch to dark ink on a light plate")
+        let outlined = AnnotationTextStyle.attributes(font: AnnotationTextStyle.font(size: 20),
+                                                      color: NSColor(hex: "111111"), presentation: .outlined)
+        try require(outlined[.strokeColor] as? NSColor == NSColor.white,
+                    "Dark text must get a light outline")
+    }
+
+    /// ⌘+ / ⌘− and the wheel step the text size through the same ladder the
+    /// toolbar offers (as in Kitty Tools), and only while text is open or
+    /// selected.
+    static func textSizeStepsWithKeyboardAndWheel() async throws {
+        let suite = "Shiguang.TextSizeStepChecks.\(UUID())"
+        let defaults = UserDefaults(suiteName: suite)!
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { defaults.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: folder) }
+        let model = AppModel(historyDirectory: folder, preferences: defaults)
+        let canvas = NativeImageCanvas(frame: NSRect(x: 0, y: 0, width: 224, height: 124))
+        canvas.bindAnnotationEditing(to: model)
+        let resetID = UUID()
+        let image = sample()
+        canvas.configure(image: image, marks: [], tool: .text, color: "111111", zoom: 1,
+                         resetID: resetID, movesWindow: false, enabled: true)
+        let point = CGPoint(x: 30, y: 30)
+        canvas.mouseDown(with: mouseEvent(.leftMouseDown, at: point, in: canvas))
+        canvas.mouseUp(with: mouseEvent(.leftMouseUp, at: point, in: canvas))
+        try require(canvas.subviews.compactMap { $0 as? NSTextView }.count == 1, "The text editor must be open")
+
+        func key(_ characters: String, modifiers: NSEvent.ModifierFlags = .command) -> NSEvent {
+            NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0,
+                             windowNumber: 0, context: nil, characters: characters,
+                             charactersIgnoringModifiers: characters, isARepeat: false, keyCode: 0)!
+        }
+        try require(model.textFontSize == 20, "Text starts at 20 pt")
+        try require(canvas.performKeyEquivalent(with: key("+")), "⌘+ must be handled while typing text")
+        try require(model.textFontSize == 24, "⌘+ must step to the next size (got \(model.textFontSize))")
+        try require(canvas.performKeyEquivalent(with: key("-")), "⌘− must be handled while typing text")
+        try require(canvas.performKeyEquivalent(with: key("-")), "⌘− must step again")
+        try require(model.textFontSize == 16, "Two ⌘− from 24 must land on 16 (got \(model.textFontSize))")
+        try require(canvas.performKeyEquivalent(with: key("=")), "⌘= must count as ⌘+")
+        try require(model.textFontSize == 20, "⌘= must step back up to 20")
+
+        let wheelUp = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1,
+                              wheel1: 3, wheel2: 0, wheel3: 0)!
+        canvas.scrollWheel(with: NSEvent(cgEvent: wheelUp)!)
+        try require(model.textFontSize == 24, "Scrolling up over the open text must grow it (got \(model.textFontSize))")
+        let wheelDown = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1,
+                                wheel1: -3, wheel2: 0, wheel3: 0)!
+        canvas.scrollWheel(with: NSEvent(cgEvent: wheelDown)!)
+        try require(model.textFontSize == 20, "Scrolling down must shrink it again (got \(model.textFontSize))")
+
+        // The model hands the new size back through configure (as the hosts
+        // do on every model change); the open editor restyles at once.
+        canvas.configure(image: image, marks: [], tool: .text, color: "111111", zoom: 1,
+                         resetID: resetID, movesWindow: false, enabled: true,
+                         textFontSize: model.textFontSize)
+        let field = try requireValue(canvas.subviews.compactMap { $0 as? NSTextView }.first,
+                                     "The editor must stay open through the size change")
+        // 20 pt of a 100 pt image shown at 1:1 is 20 pt on screen.
+        try require(abs(field.font!.pointSize - 20) < 0.01,
+                    "The open text must restyle to the stepped size (got \(field.font!.pointSize))")
+
+        // Without text open or selected, ⌘+ is not the canvas's to handle.
+        canvas.commitPendingText()
+        try require(!canvas.performKeyEquivalent(with: key("+")), "⌘+ must not be swallowed when no text is selected")
+    }
+
+    /// With a real window, the open text editor must look like the mark it
+    /// becomes: rounded semibold text with a soft drop shadow, and a tinted
+    /// plate behind the "底色" style. Snapshots both editor styles and the
+    /// committed marks and compares the ink they lay down.
+    static func textEditorMatchesCommittedLook() async throws {
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 300, height: 160),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        let canvas = NativeImageCanvas(frame: NSRect(x: 0, y: 0, width: 300, height: 160))
+        window.contentView = canvas
+        var marks: [Mark] = []
+        canvas.onMark = { marks.append($0) }
+
+        func open(presentation: TextPresentation) -> (snapshot: NSBitmapImageRep, field: NSTextView) {
+            canvas.configure(image: sample(), marks: marks, tool: .text, color: "E45F3C", zoom: 1,
+                             resetID: UUID(), movesWindow: false, enabled: true,
+                             textFontSize: 28, textPresentation: presentation)
+            // Clear of the previously committed mark, so the click starts a
+            // new text instead of picking the existing one up.
+            let point = presentation == .plain ? CGPoint(x: 60, y: 30) : CGPoint(x: 60, y: 96)
+            canvas.mouseDown(with: mouseEvent(.leftMouseDown, at: point, in: canvas))
+            canvas.mouseUp(with: mouseEvent(.leftMouseUp, at: point, in: canvas))
+            guard let field = canvas.subviews.compactMap({ $0 as? NSTextView }).first else {
+                FileHandle.standardError.write("MISS \(presentation) at \(point) imageRect?\n".data(using: .utf8)!)
+                return (emptyBitmap(), NSTextView())
+            }
+            field.string = "标注 Abc"
+            canvas.textDidChange(Notification(name: NSText.didChangeNotification, object: field))
+            window.orderFront(nil)
+            window.makeFirstResponder(field)
+            canvas.layoutSubtreeIfNeeded()
+            guard let content = window.contentView,
+                  let bitmap = content.bitmapImageRepForCachingDisplay(in: content.bounds) else {
+                return (emptyBitmap(), NSTextView())
+            }
+            content.cacheDisplay(in: content.bounds, to: bitmap)
+            if let env = ProcessInfo.processInfo.environment["TEXT_EDITOR_SNAPSHOT_\(presentation.rawValue.uppercased())"] {
+                try? bitmap.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: env))
+            }
+            return (bitmap, field)
+        }
+
+        let (plainShot, plainField) = open(presentation: .plain)
+        try require(plainField.string == "标注 Abc", "The plain text must be in the editor")
+        let plainInk = reddishPixels(plainShot)
+        try require(plainInk > 40,
+                    "The editor must paint the text in its annotation color (found \(plainInk) px)")
+
+        canvas.commitPendingText()
+        try require(marks.count == 1 && marks[0].text == "标注 Abc", "Committing must add the mark")
+        // The committed mark must look the same as the text being typed: the
+        // same rounded font, color and shadow, now painted by the renderer.
+        canvas.configure(image: sample(), marks: marks, tool: .pointer, color: "E45F3C", zoom: 1,
+                         resetID: UUID(), movesWindow: false, enabled: true)
+        canvas.layoutSubtreeIfNeeded()
+        if let content = window.contentView,
+           let bitmap = content.bitmapImageRepForCachingDisplay(in: content.bounds) {
+            content.cacheDisplay(in: content.bounds, to: bitmap)
+            let committedInk = reddishPixels(bitmap)
+            try require(committedInk > 40,
+                        "The committed text must render with the same ink as the editor (found \(committedInk) px)")
+            if let env = ProcessInfo.processInfo.environment["TEXT_EDITOR_SNAPSHOT_COMMITTED"] {
+                try? bitmap.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: env))
+            }
+        }
+
+        let (plateShot, _) = open(presentation: .highlighted)
+        let plateInk = tintedPixels(plateShot)
+        try require(plateInk > 200,
+                    "The 底色 editor must show a tinted plate behind the text (found \(plateInk) px)")
+        canvas.commitPendingText()
+        window.orderOut(nil)
+    }
+
+    private static func emptyBitmap() -> NSBitmapImageRep {
+        NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 1, pixelsHigh: 1, bitsPerSample: 8,
+                         samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                         colorSpaceName: .deviceRGB, bytesPerRow: 4, bitsPerPixel: 32)!
+    }
+
+    /// Ink of the red annotation color (text edges are antialiased, so this
+    /// counts anything clearly red rather than an exact match).
+    private static func reddishPixels(_ bitmap: NSBitmapImageRep) -> Int {
+        var count = 0
+        guard bitmap.pixelsWide > 0, bitmap.pixelsHigh > 0 else { return 0 }
+        for x in 0..<bitmap.pixelsWide {
+            for y in 0..<bitmap.pixelsHigh {
+                guard let c = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB) else { continue }
+                if c.redComponent > 0.6, c.greenComponent < 0.6, c.blueComponent < 0.6,
+                   c.redComponent - c.greenComponent > 0.2 { count += 1 }
+            }
+        }
+        return count
+    }
+
+    /// The 20 % tinted plate behind "底色" text on a white image.
+    private static func tintedPixels(_ bitmap: NSBitmapImageRep) -> Int {
+        var count = 0
+        guard bitmap.pixelsWide > 0, bitmap.pixelsHigh > 0 else { return 0 }
+        for x in 0..<bitmap.pixelsWide {
+            for y in 0..<bitmap.pixelsHigh {
+                guard let c = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB) else { continue }
+                if c.redComponent > 0.95, c.greenComponent < 0.93, c.greenComponent > 0.7,
+                   c.blueComponent < 0.93, c.redComponent - c.blueComponent > 0.08 { count += 1 }
+            }
+        }
+        return count
+    }
+
+    /// The view point of a normalized image point in a 224 x 124 canvas
+    /// showing the 200 x 100 sample at 1:1.
+    private static func imagePointInView(_ point: UnitPoint, canvas: NativeImageCanvas,
+                                         imageSize: CGSize) -> CGPoint {
+        let scale = min(max(1, canvas.bounds.width - 24) / imageSize.width,
+                        max(1, canvas.bounds.height - 24) / imageSize.height)
+        return CGPoint(x: (canvas.bounds.width - imageSize.width * scale) / 2 + point.x * imageSize.width * scale,
+                       y: (canvas.bounds.height - imageSize.height * scale) / 2 + point.y * imageSize.height * scale)
+    }
+
+    static func scrollCaptureUsesThemeBlueBorder() async throws {
+        let color = try requireValue(ScrollCaptureChrome.borderNSColor.usingColorSpace(.sRGB),
+                                     "The long-screenshot border must have an sRGB color")
+        try require(color.blueComponent > color.greenComponent &&
+                    color.greenComponent > color.redComponent &&
+                    color.blueComponent > 0.9 && color.redComponent < 0.5,
+                    "The fixed long-screenshot border must use the theme's light blue")
     }
 
     static func textPixels() async throws {
@@ -1589,6 +2022,51 @@ struct EditorFeatureChecks {
                     "URL percent encoding must decode")
     }
 
+    static func qrCodeRecognition() async throws {
+        let payload = "https://example.com/nookbox?ref=qr"
+        let generator = CIFilter(name: "CIQRCodeGenerator")!
+        generator.setValue(Data(payload.utf8), forKey: "inputMessage")
+        generator.setValue("H", forKey: "inputCorrectionLevel")
+        let code = try requireValue(generator.outputImage,
+                                    "The QR generator must produce an image")
+        let scaled = code.transformed(by: CGAffineTransform(scaleX: 8, y: 8))
+        let context = CIContext(options: nil)
+        let cg = try requireValue(context.createCGImage(scaled, from: scaled.extent),
+                                  "The QR image must rasterize")
+
+        let found = QRCodeTools.codes(in: cg)
+        try require(found == [payload], "A generated QR code must decode to its payload: \(found)")
+        try require(QRCodeTools.link(for: payload)?.absoluteString == payload,
+                    "An http payload must be offered as a link")
+        try require(QRCodeTools.link(for: "WIFI:S:nookbox;T:WPA;P:secret;;") == nil,
+                    "A Wi-Fi payload is plain text, not a link a browser can open")
+        try require(QRCodeTools.link(for: "example.com") == nil,
+                    "Text without a scheme must not be treated as a link")
+
+        let blank = CGContext(data: nil, width: 120, height: 120, bitsPerComponent: 8, bytesPerRow: 0,
+                              space: CGColorSpaceCreateDeviceRGB(),
+                              bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        blank.setFillColor(CGColor(gray: 1, alpha: 1))
+        blank.fill(CGRect(x: 0, y: 0, width: 120, height: 120))
+        try require(QRCodeTools.codes(in: blank.makeImage()!).isEmpty,
+                    "A blank image must not report a QR code")
+
+        // The model hands the payloads to the result window and leaves the
+        // screenshot untouched, so the user can still confirm or cancel it.
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let model = AppModel(historyDirectory: folder)
+        var shown: [String] = []
+        model.showQRCodes = { shown = $0 }
+        model.acceptImage(NSImage(cgImage: cg, size: CGSize(width: cg.width, height: cg.height)),
+                          title: "QR", presentEditor: false)
+        model.recognizeQRCodes()
+        try await waitUntil("QR recognition must finish") { !model.isBusy }
+        try require(shown == [payload], "The screenshot's QR payloads must reach the result window: \(shown)")
+        try require(model.draftImage != nil && model.editorMode == .annotation,
+                    "Reading a QR code must keep the screenshot open for editing")
+    }
+
     static func launcherCodecCommands() throws {
         let base64 = LauncherCodecRequest("B64 5L2g5aW9")?.preview()
         let decoded = try base64?.decoded.get()
@@ -1628,16 +2106,58 @@ struct EditorFeatureChecks {
                     "Launcher parser must accept a command immediately followed by Chinese")
         try require(QuickLauncherCommand.matching("sfz") == .random(.identityCard),
                     "Launcher commands must expose short Chinese aliases")
+        try require(QuickLauncherCommand.matching("yhk") == .random(.bankCard) &&
+                    QuickLauncherCommand.matching("姓名") == .random(.name),
+                    "Launcher commands must support uTools aliases for bank card and name")
+        try require(QuickLauncherCommand.matching("xt") == .variable(.lowerCamel) &&
+                    QuickLauncherCommand.matching("dt") == .variable(.upperCamel) &&
+                    QuickLauncherCommand.matching("xhx") == .variable(.snakeCase) &&
+                    QuickLauncherCommand.matching("dhx") == .variable(.kebabCase) &&
+                    QuickLauncherCommand.matching("cl") == .variable(.constantCase),
+                    "Every variable naming shortcut must resolve to its style")
         try require(VariableNameTransformer.convert(
             "snake API response", defaultStyle: .lowerCamel).value == "api_response",
                     "Command prefixes must override the selected variable style")
         try require(VariableNameTransformer.convert(
             "upper API response", defaultStyle: .lowerCamel).value == "API_RESPONSE",
                     "Constant command must generate upper snake case")
+        try require(QuickLauncherParser.invocation(from: "xt") ==
+                    QuickLauncherInvocation(command: .variable(.lowerCamel), argument: ""),
+                    "A bare variable command must wait for its argument")
+        try require(QuickLauncherParser.invocation(from: "ip")?.command == .random(.ipv4),
+                    "The random IP alias must keep resolving to a command")
         try require(RandomDataType.fromKeyword("地址") == .address,
                     "Quick input must recognize the address keyword")
         try require(RandomDataType.fromKeyword("  IP  ") == .ipv4,
                     "Quick input keyword matching must ignore whitespace and case")
+        try require(LocalNetworkInfo.matchesQuery("ip") &&
+                    LocalNetworkInfo.matchesQuery("  IP  ") &&
+                    LocalNetworkInfo.matchesQuery("本机IP") &&
+                    LocalNetworkInfo.matchesQuery("my ip"),
+                    "The launcher must resolve the local IP keywords")
+        try require(!LocalNetworkInfo.matchesQuery("随机ip") &&
+                    !LocalNetworkInfo.matchesQuery("randomip") &&
+                    !LocalNetworkInfo.matchesQuery("ipv6") &&
+                    !LocalNetworkInfo.matchesQuery("ipconfig"),
+                    "Random IP keywords and lookalikes must not resolve to local addresses")
+        let localAddresses = LocalNetworkInfo.addresses()
+        for item in localAddresses {
+            let parts = item.address.split(separator: ".").compactMap { Int($0) }
+            try require(parts.count == 4 && parts.allSatisfy { (0...255).contains($0) },
+                        "Local address \(item.address) must be a valid IPv4 value")
+            try require(!item.address.hasPrefix("127.") && !item.address.hasPrefix("169.254."),
+                        "Loopback and link-local addresses must never be listed")
+            try require(!item.interface.hasPrefix("lo"),
+                        "The loopback interface must never be listed")
+        }
+        try require(Set(localAddresses.map(\.id)).count == localAddresses.count,
+                    "Local addresses must not contain duplicates")
+        if let first = localAddresses.first {
+            try require(first.kind == .lan,
+                        "The primary LAN address must sort before VPN and bridge addresses")
+        }
+        try require(LocalNetworkInfo.addresses(maxAge: 60) == localAddresses,
+                    "Local addresses must be served from the short-lived cache")
         try require(RandomDataType.fromKeyword("身份证") == .identityCard,
                     "Quick input must recognize the identity card keyword")
         try require(RandomDataType.fromKeyword("random-email") == nil,
@@ -1663,6 +2183,18 @@ struct EditorFeatureChecks {
             case .identityCard:
                 try require(value.count == 18 && RandomDataGenerator.isChecksumValidIdentityCard(value),
                             "Generated identity card must have a valid checksum")
+            case .bankCard:
+                try require(value.count == 16 && RandomDataGenerator.isLuhnValidBankCard(value),
+                            "Generated bank card must pass Luhn checksum")
+            case .company:
+                try require(value.hasSuffix("公司") && value.count >= 8,
+                            "Generated company name must look like a complete Chinese enterprise name")
+            case .domain:
+                try require(value.hasPrefix("https://") && value.hasSuffix(".example.com"),
+                            "Generated domain URL must use safe example.com host")
+            case .timestamp:
+                try require(value.count == 10 && value.allSatisfy(\.isNumber),
+                            "Generated Unix timestamp must contain 10 digits")
             case .uuid:
                 try require(UUID(uuidString: value) != nil, "Generated UUID must be valid")
             case .password:
@@ -1675,6 +2207,115 @@ struct EditorFeatureChecks {
             case .name:
                 try require(value.count >= 2, "Generated name must contain at least two characters")
             }
+        }
+    }
+
+    static func utoolsLauncherEnhancements() async throws {
+        // Custom quick actions: template placeholders render fresh random values.
+        let rendered = QuickActionTemplate.render("账号 ${姓名} ${手机号} ${邮箱}")
+        try require(rendered.hasPrefix("账号 ") && !rendered.contains("${"),
+                    "Every known placeholder must be replaced: \(rendered)")
+        try require(QuickActionTemplate.variableNames(in: "a ${姓名} b ${手机号} ${/x/}") == ["姓名", "手机号"],
+                    "Placeholder scanning must ignore regex tokens")
+        try require(QuickActionTemplate.unknownVariables(in: "${姓名} ${不存在}") == ["不存在"],
+                    "Unknown placeholders must be reported for the editor")
+        try require(QuickActionTemplate.render("$${姓名} ${不存在}") == "${姓名} ${不存在}",
+                    "Escaped and unknown placeholders must stay verbatim")
+        try require(QuickActionTemplate.render("手机 ${/1[3-9]\\d{9}/}").range(
+            of: #"^手机 1[3-9]\d{9}$"#, options: .regularExpression) != nil,
+                    "Regex placeholders must expand to a matching sample")
+        try require(QuickActionTemplate.render("${/^(a|b)+$/}").range(
+            of: #"^(a|b)+$"#, options: .regularExpression) != nil,
+                    "Anchored alternation must expand to a matching sample")
+        try require(RegexSampleGenerator.generate("(?=x)") == nil,
+                    "Unsupported regex syntax must yield nil instead of a wrong value")
+
+        // User-defined variables: candidate lists and regex samples.
+        let department = CustomQuickActionVariable(name: "科室", kind: .list, values: "内科\n外科, 急诊科，儿科")
+        try require(department.isValid && department.candidates == ["内科", "外科", "急诊科", "儿科"],
+                    "Candidate lists must split on newlines, ASCII and full-width commas")
+        try require(["内科", "外科", "急诊科", "儿科"].contains(department.generate() ?? ""),
+                    "A list variable must only ever produce one of its candidates")
+        let order = CustomQuickActionVariable(name: "订单号", kind: .regex, pattern: "ZY-[0-9]{4}")
+        try require(order.isValid, "A supported regex variable must be valid")
+        try require((order.generate() ?? "").range(of: #"^ZY-\d{4}$"#, options: .regularExpression) != nil,
+                    "A regex variable must produce a matching sample")
+        try require(!CustomQuickActionVariable(name: "坏 名字", kind: .list, values: "a").isValid,
+                    "Variable names must stay a single placeholder token")
+        try require(!CustomQuickActionVariable(name: "科室", kind: .list, values: "  ").isValid,
+                    "A list variable without candidates must be rejected")
+        try require(!CustomQuickActionVariable(name: "订单号", kind: .regex, pattern: "(?=x)").isValid,
+                    "An unsupported regex must be rejected")
+        let withDepartment = QuickActionTemplate.render("患者 ${姓名} 就诊于 ${科室}", variables: [department])
+        try require(withDepartment.hasPrefix("患者 ") && withDepartment.contains(" 就诊于 ") &&
+                    !withDepartment.contains("${"),
+                    "Custom variables must render inside a template: \(withDepartment)")
+        try require(department.candidates.contains { withDepartment.hasSuffix("就诊于 \($0)") },
+                    "The rendered value must be one of the custom candidates")
+        try require(QuickActionTemplate.unknownVariables(in: "${科室} ${未知}", variables: [department]) == ["未知"],
+                    "Custom variables must not be reported as unknown")
+        let encodedVariable = try JSONEncoder().encode([department, order])
+        let decodedVariable = try JSONDecoder().decode([CustomQuickActionVariable].self, from: encodedVariable)
+        try require(decodedVariable == [department, order], "Custom variables must survive JSON round trips")
+        let partialVariable = try JSONDecoder().decode(
+            [CustomQuickActionVariable].self,
+            from: Data(#"[{"name":"科室","values":"内科"}]"#.utf8)
+        )
+        try require(partialVariable.count == 1 && partialVariable[0].kind == .list &&
+                    partialVariable[0].pattern.isEmpty && partialVariable[0].isValid,
+                    "Backups without kind or id must still decode")
+        for variable in QuickActionVariable.all {
+            let value = variable.generate()
+            try require(!value.isEmpty, "Variable \(variable.name) must render a value")
+        }
+        let action = CustomQuickAction(title: " 测试账号 ", keyword: " TestUser ", template: " ${姓名} ")
+        try require(action.isValid && action.normalizedTitle == "测试账号" &&
+                    action.normalizedKeyword == "testuser" && action.normalizedTemplate == "${姓名}",
+                    "Custom actions must normalize whitespace and keyword case")
+        try require(!CustomQuickAction(title: "  ", keyword: "", template: "${姓名}").isValid,
+                    "A custom action without a title must be rejected")
+        let encoded = try JSONEncoder().encode([action])
+        let decoded = try JSONDecoder().decode([CustomQuickAction].self, from: encoded)
+        try require(decoded == [action], "Custom actions must survive JSON round trips")
+        let partial = try JSONDecoder().decode(
+            [CustomQuickAction].self,
+            from: Data(#"[{"title":"仅标题","template":"${姓名}"}]"#.utf8)
+        )
+        try require(partial.count == 1 && partial[0].keyword.isEmpty && !partial[0].id.uuidString.isEmpty,
+                    "Backups without keyword or id must still decode")
+
+        let hexColor = try requireValue(LauncherColorPreview.parse("#0C6EF3"), "6-digit HEX must parse")
+        try require(hexColor.hexString == "#0C6EF3" &&
+                    hexColor.rgbString == "rgb(12, 110, 243)" &&
+                    hexColor.hslString == "hsl(215, 91%, 50%)",
+                    "HEX color must convert accurately to RGB and HSL")
+        let shortHex = try requireValue(LauncherColorPreview.parse("#0cf"), "3-digit HEX must parse")
+        try require(shortHex.hexString == "#00CCFF" && shortHex.rgbString == "rgb(0, 204, 255)",
+                    "3-digit HEX shorthand must expand cleanly")
+        let rgbaColor = try requireValue(LauncherColorPreview.parse("rgba(255, 87, 51, 0.5)"), "rgba() must parse")
+        try require(rgbaColor.hexString == "#FF573380" && rgbaColor.rgbString == "rgba(255, 87, 51, 0.5)",
+                    "Alpha channel must survive RGBA to HEX8 conversion")
+        let hslColor = try requireValue(LauncherColorPreview.parse("hsl(215, 91%, 50%)"), "hsl() must parse")
+        try require(abs(hslColor.red - 12) <= 2 && abs(hslColor.green - 110) <= 2 && abs(hslColor.blue - 243) <= 2,
+                    "HSL input must round-trip back to RGB")
+        for nonColor in ["xt 用户登录", "#12", "#GGGGGG", "rgb(300, 0, 0)", "https://example.com"] {
+            try require(LauncherColorPreview.parse(nonColor) == nil, "Non-color query '\(nonColor)' must not match color helper")
+        }
+
+        let shanghai = TimeZone(identifier: "Asia/Shanghai")!
+        let secTS = try requireValue(LauncherTimestampPreview.parse("1700000000", timeZone: shanghai),
+                                     "10-digit Unix timestamp must parse")
+        try require(secTS.localDateTime == "2023-11-15 06:13:20" &&
+                    secTS.iso8601UTC == "2023-11-14T22:13:20Z" &&
+                    secTS.unixMilliseconds == "1700000000000",
+                    "10-digit timestamp must decode to local time, UTC, and ms")
+        let msTS = try requireValue(LauncherTimestampPreview.parse("1700000000000", timeZone: shanghai),
+                                    "13-digit Unix timestamp must parse")
+        try require(msTS.unixSeconds == "1700000000" && msTS.localDateTime == secTS.localDateTime,
+                    "13-digit timestamp must decode identically to seconds")
+        for nonTS in ["13800138000", "6222021234567890", "440106199001011234", "url"] {
+            try require(LauncherTimestampPreview.parse(nonTS) == nil,
+                        "Phone/bank/ID numbers ('\(nonTS)') must not be mistaken for Unix timestamps")
         }
     }
 
@@ -1998,6 +2639,21 @@ struct EditorFeatureChecks {
         try require(abs(pinnedFrame.minX - 275) < 0.01 && abs(pinnedFrame.minY - 237.5) < 0.01 &&
                     bounds.contains(pinnedFrame),
                     "Pinned image zoom must keep the point under the pointer stable")
+
+        let pinControls = [CGRect(x: 362, y: 162, width: 28, height: 28),
+                           CGRect(x: 266, y: 122, width: 124, height: 34)]
+        try require(!PinnedWindowGeometry.shouldCloseOnClick(
+            clickCount: 1, modifiers: [], point: CGPoint(x: 120, y: 90), protectedRects: pinControls
+        ), "Single-clicking a pinned image must not close it")
+        try require(PinnedWindowGeometry.shouldCloseOnClick(
+            clickCount: 2, modifiers: [], point: CGPoint(x: 120, y: 90), protectedRects: pinControls
+        ), "Double-clicking the pinned image body must close it")
+        try require(!PinnedWindowGeometry.shouldCloseOnClick(
+            clickCount: 2, modifiers: [.control], point: CGPoint(x: 120, y: 90), protectedRects: pinControls
+        ), "Control-clicking a pinned image must keep opening the context menu")
+        try require(!PinnedWindowGeometry.shouldCloseOnClick(
+            clickCount: 2, modifiers: [], point: CGPoint(x: 300, y: 136), protectedRects: pinControls
+        ), "Double-clicking inside the opacity controls must not close the pinned image")
     }
 
     static func retinaCropAndMarkAnchors() async throws {
@@ -2661,6 +3317,176 @@ struct EditorFeatureChecks {
                     "AI must translate every paragraph in one request: \(bodies.count) \(model.translatedText)")
     }
 
+    @MainActor
+    static func msnipFeatureParityChecks() throws {
+        let cjkMerged = OCRTools.mergeLineBreaks("第一行中文字\n第二行接着写\n\n新段落开始\n继续这一段")
+        try require(cjkMerged == "第一行中文字第二行接着写\n\n新段落开始继续这一段",
+                    "CJK line merge failed: \(cjkMerged)")
+
+        let englishMerged = OCRTools.mergeLineBreaks("trans-\nlation tool\nworks offline\n\nSecond line")
+        try require(englishMerged == "translation tool works offline\n\nSecond line",
+                    "Latin/hyphenated line merge failed: \(englishMerged)")
+
+        let previousGlobalAppearance = UserDefaults.standard.string(forKey: "appearanceMode")
+        UserDefaults.standard.removeObject(forKey: "appearanceMode")
+        let suite = "Shiguang.MSnipParity.\(UUID())"
+        let defaults = UserDefaults(suiteName: suite)!
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer {
+            if let previousGlobalAppearance {
+                UserDefaults.standard.set(previousGlobalAppearance, forKey: "appearanceMode")
+            } else {
+                UserDefaults.standard.removeObject(forKey: "appearanceMode")
+            }
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: folder)
+        }
+        let model = AppModel(historyDirectory: folder, preferences: defaults)
+
+        try require(model.appearanceMode == .system, "Default appearance mode should follow system")
+        model.appearanceMode = .dark
+        try require(model.isEffectiveDarkMode, "Dark mode should report effective dark")
+        model.toggleAppearanceMode()
+        try require(model.appearanceMode == .light && !model.isEffectiveDarkMode,
+                    "Toggle from dark should switch to light")
+
+        try require(!model.hasDuplicateHotkeys, "Default hotkeys must have no duplicates")
+        model.translateHotkey = model.captureHotkey
+        try require(model.hasDuplicateHotkeys, "Duplicate hotkeys must be detected")
+        model.resetDefaultHotkeys()
+        try require(!model.hasDuplicateHotkeys && model.translateHotkey.symbol == HotkeySettings(key: "T").symbol,
+                    "resetDefaultHotkeys must restore conflict-free defaults")
+
+        model.startTextTranslation()
+        model.sourceEdited("Hello\nworld")
+        model.mergeSourceLineBreaks()
+        try require(model.sourceText == "Hello world", "mergeSourceLineBreaks should update sourceText")
+
+        model.languageEdited(source: "en", target: "zh-Hans")
+        model.swapTranslationLanguages()
+        try require(model.sourceLanguage == "zh-Hans" && model.targetLanguage == "en",
+                    "swapTranslationLanguages should swap source and target")
+    }
+
+    static func toolboxJSONSyntaxAndSearch() throws {
+        let sample = """
+        {
+            // 用户信息
+            "fullName": "邓刚",
+            "sex": 1,
+            "active": true,
+            "remark": null,
+            "tags": ["vip", "河南省汝南县xx路"]
+        }
+        """
+        let ns = sample as NSString
+        let tokens = JSONSyntaxLexer.tokenize(sample)
+
+        func texts(_ kind: JSONTokenKind) -> [String] {
+            tokens.filter { $0.kind == kind }.map { ns.substring(with: $0.range) }
+        }
+
+        try require(texts(.key) == ["\"fullName\"", "\"sex\"", "\"active\"", "\"remark\"", "\"tags\""],
+                    "JSON keys must be distinguished from string values: \(texts(.key))")
+        try require(texts(.string) == ["\"邓刚\"", "\"vip\"", "\"河南省汝南县xx路\""],
+                    "JSON string values must be tokenized cleanly: \(texts(.string))")
+        try require(texts(.number) == ["1"], "JSON numbers must be tokenized: \(texts(.number))")
+        try require(texts(.boolean) == ["true"], "JSON booleans must be tokenized: \(texts(.boolean))")
+        try require(texts(.null) == ["null"], "JSON null must be tokenized: \(texts(.null))")
+        try require(texts(.comment) == ["// 用户信息"], "JSON comments must be tokenized: \(texts(.comment))")
+        try require(texts(.brace) == ["{", "[", "]", "}"], "JSON braces/brackets must be tokenized: \(texts(.brace))")
+
+        try require(JSONSyntaxLexer.detectIndentUnit(in: sample) == 4,
+                    "4-space indented JSON must detect indent unit 4")
+        let formattedTwoSpace = try JSONTool.format("{\"a\":{\"b\":1}}")
+        try require(JSONSyntaxLexer.detectIndentUnit(in: formattedTwoSpace) == 2,
+                    "2-space formatted JSON must detect indent unit 2")
+
+        let ciMatches = JSONSearchEngine.findMatches(in: sample, query: "fullname", matchCase: false)
+        try require(ciMatches.count == 1 && ns.substring(with: ciMatches[0]) == "fullName",
+                    "Case-insensitive JSON search failed: \(ciMatches)")
+        let csMiss = JSONSearchEngine.findMatches(in: sample, query: "fullname", matchCase: true)
+        try require(csMiss.isEmpty, "Case-sensitive JSON search must reject wrong case")
+        let cjkMatches = JSONSearchEngine.findMatches(in: sample, query: "邓刚", matchCase: true)
+        try require(cjkMatches.count == 1 && ns.substring(with: cjkMatches[0]) == "邓刚",
+                    "Chinese JSON search failed: \(cjkMatches)")
+
+        let multiMatches = JSONSearchEngine.findMatches(in: sample, query: "\"", matchCase: false)
+        try require(multiMatches.count == 16, "Expected 16 quote matches, got \(multiMatches.count)")
+        try require(JSONSearchEngine.stepIndex(current: 15, count: multiMatches.count, forward: true) == 0,
+                    "Forward search step must wrap around to 0")
+        try require(JSONSearchEngine.stepIndex(current: 0, count: multiMatches.count, forward: false) == 15,
+                    "Backward search step must wrap around to count - 1")
+        let anchor = (sample as NSString).range(of: "\"sex\"").location
+        let initialIdx = JSONSearchEngine.initialMatchIndex(matches: multiMatches, anchorLocation: anchor)
+        try require(multiMatches[initialIdx].location == anchor,
+                    "initialMatchIndex must jump to nearest match at or after cursor")
+    }
+
+    static func launcherWindowDragGeometryChecks() throws {
+        let suite = "Shiguang.LauncherDrag.\(UUID())"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let mainVisible = CGRect(x: 0, y: 40, width: 1680, height: 985)
+        let collapsedSize = CGSize(width: 640, height: 66)
+
+        try require(LauncherWindowGeometry.storedAnchor(in: defaults) == nil,
+                    "Fresh preferences should not have a custom launcher anchor")
+        let defaultPlacement = LauncherWindowGeometry.initialFrame(
+            size: collapsedSize,
+            defaultVisibleFrame: mainVisible,
+            allVisibleFrames: [mainVisible],
+            savedAnchor: nil
+        )
+        try require(abs(defaultPlacement.frame.midX - mainVisible.midX) < 0.5 &&
+                    abs(defaultPlacement.topEdge - (mainVisible.maxY - 24)) < 0.5,
+                    "Default launcher placement should sit centered near top: \(defaultPlacement)")
+
+        let draggedFrame = CGRect(x: 220, y: 610, width: 640, height: 66)
+        LauncherWindowGeometry.saveAnchor(for: draggedFrame, in: defaults)
+        let restoredAnchor = LauncherWindowGeometry.storedAnchor(in: defaults)
+        try require(restoredAnchor == LauncherWindowGeometry.Anchor(midX: 540, topY: 676),
+                    "Saved launcher anchor mismatch: \(String(describing: restoredAnchor))")
+
+        let restoredPlacement = LauncherWindowGeometry.initialFrame(
+            size: collapsedSize,
+            defaultVisibleFrame: mainVisible,
+            allVisibleFrames: [mainVisible],
+            savedAnchor: restoredAnchor
+        )
+        try require(restoredPlacement.frame.equalTo(draggedFrame) && restoredPlacement.topEdge == 676,
+                    "Reopening launcher must restore user's dragged position: \(restoredPlacement)")
+
+        let disconnectedPlacement = LauncherWindowGeometry.initialFrame(
+            size: collapsedSize,
+            defaultVisibleFrame: mainVisible,
+            allVisibleFrames: [mainVisible],
+            savedAnchor: LauncherWindowGeometry.Anchor(midX: 3400, topY: 800)
+        )
+        try require(abs(disconnectedPlacement.frame.midX - mainVisible.midX) < 0.5,
+                    "Disconnected display anchor must fall back to active screen: \(disconnectedPlacement)")
+
+        let expanded = LauncherWindowGeometry.resizedFrame(
+            currentFrame: draggedFrame,
+            targetSize: CGSize(width: 640, height: 320),
+            pinnedTopEdge: 676,
+            visibleFrame: mainVisible
+        )
+        try require(expanded.midX == draggedFrame.midX && expanded.maxY == 676,
+                    "Expanding results must keep dragged top edge and midX pinned: \(expanded)")
+
+        let lowDragged = CGRect(x: 220, y: 120, width: 640, height: 66)
+        let clampedExpanded = LauncherWindowGeometry.resizedFrame(
+            currentFrame: lowDragged,
+            targetSize: CGSize(width: 640, height: 360),
+            pinnedTopEdge: lowDragged.maxY,
+            visibleFrame: mainVisible
+        )
+        try require(clampedExpanded.minY == mainVisible.minY + 8,
+                    "Expanding near bottom of screen must clamp above dock/screen bottom: \(clampedExpanded)")
+    }
+
     static func main() async {
         var checks: [(String, () async throws -> Void)] = [
             ("legacy_history_and_text_roundtrip", legacyMarks),
@@ -2668,13 +3494,18 @@ struct EditorFeatureChecks {
             ("annotation_marks_can_be_moved", annotationMarksCanBeMoved),
             ("selected_marks_delete_nudge_restyle_and_reedit", selectedAnnotationEditing),
             ("selecting_a_mark_adopts_its_style", selectingMarkAdoptsItsStyle),
+            ("typed_size_applies_before_canvas_click", typedSizeAppliesBeforeCanvasClick),
             ("hovering_marks_shows_edit_pointer", hoveringMarksShowsEditPointer),
+            ("freehand_tools_draw_over_existing_marks", freehandToolsDrawOverExistingMarks),
             ("eyedropper_samples_clicked_pixel", eyedropperSamplesClickedPixel),
             ("portrait_text_size_matches_points", textSizeMatchesPointsInPortraitImages),
             ("status_menu_key_equivalents", menuKeyEquivalents),
             ("toolbar_popover_keys_reach_canvas", toolbarPopoverKeysReachCanvas),
             ("tool_shortcuts_follow_toolbar_order", toolShortcutsFollowToolbarOrder),
             ("text_field_grows_with_content", textFieldGrowsWithContent),
+            ("text_editor_matches_committed_look", textEditorMatchesCommittedLook),
+            ("text_size_steps_with_keyboard_and_wheel", textSizeStepsWithKeyboardAndWheel),
+            ("scroll_capture_uses_theme_blue_border", scrollCaptureUsesThemeBlueBorder),
             ("text_annotation_export_pixels", textPixels),
             ("mosaic_changes_only_selected_pixels", mosaicPixels),
             ("advanced_annotation_styles", advancedAnnotationStyles),
@@ -2709,8 +3540,13 @@ struct EditorFeatureChecks {
             ("image_translation_row_styles", imageTranslationRowStyles),
             ("image_translation_editor_flow", imageTranslationEditorFlow),
             ("toolbox_encoding_and_decoding", toolboxEncodingAndDecoding),
+            ("qr_code_recognition", qrCodeRecognition),
             ("launcher_codec_commands", launcherCodecCommands),
-            ("variable_names_and_random_test_data", textToolboxGeneration)
+            ("variable_names_and_random_test_data", textToolboxGeneration),
+            ("utools_launcher_color_timestamp_and_variable_styles", utoolsLauncherEnhancements),
+            ("msnip_line_merge_appearance_and_hotkey_checks", msnipFeatureParityChecks),
+            ("toolbox_json_syntax_highlighting_and_search", toolboxJSONSyntaxAndSearch),
+            ("launcher_window_drag_anchor_and_resize_geometry", launcherWindowDragGeometryChecks)
         ]
         if !ProcessInfo.processInfo.arguments.contains("--skip-video") { checks.append(("playable_mp4_and_animated_gif_export", movieAndGIF)) }
         var failures = 0

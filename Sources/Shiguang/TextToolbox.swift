@@ -195,6 +195,10 @@ enum QuickLauncherCommand: Hashable, Identifiable {
             case .identityCard: return "idcard"
             case .uuid: return "uuid"
             case .password: return "password"
+            case .bankCard: return "bank"
+            case .company: return "company"
+            case .domain: return "domain"
+            case .timestamp: return "ts"
             }
         }
     }
@@ -214,6 +218,10 @@ enum QuickLauncherCommand: Hashable, Identifiable {
         case .random(.identityCard): return ["idcard", "identitycard", "sfz", "身份证"]
         case .random(.uuid): return ["uuid", "guid"]
         case .random(.password): return ["password", "pwd", "mm", "密码"]
+        case .random(.bankCard): return ["bank", "bankcard", "yhk", "银行卡", "银行卡号"]
+        case .random(.company): return ["company", "corp", "gs", "公司", "公司名", "企业"]
+        case .random(.domain): return ["domain", "site", "website", "wz", "ym", "网址", "域名"]
+        case .random(.timestamp): return ["ts", "timestamp", "unix", "sjc", "时间戳"]
         }
     }
 
@@ -258,6 +266,11 @@ enum QuickLauncherCommand: Hashable, Identifiable {
             command.aliases.contains { $0.lowercased() == value }
         }
     }
+
+    static func isAllRandomKeyword(_ token: String) -> Bool {
+        let value = token.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return ["random", "mock", "faker", "sj", "随机", "随机数据", "假数据", "测试数据"].contains(value)
+    }
 }
 
 struct QuickLauncherInvocation: Equatable {
@@ -279,7 +292,10 @@ enum QuickLauncherParser {
             return QuickLauncherInvocation(command: command, argument: argument)
         }
 
+        // `xt用户登录`: a naming command glued to Chinese text without a space.
+        // Random data keywords stay exact so plain searches never trigger them.
         let aliases = QuickLauncherCommand.all
+            .filter { if case .variable = $0 { return true } else { return false } }
             .flatMap { command in command.aliases.map { ($0.lowercased(), command) } }
             .sorted { $0.0.count > $1.0.count }
         for (alias, command) in aliases {
@@ -306,6 +322,10 @@ enum RandomDataType: String, CaseIterable, Hashable, Identifiable {
     case phone
     case ipv4
     case identityCard
+    case bankCard
+    case company
+    case domain
+    case timestamp
     case uuid
     case password
 
@@ -319,6 +339,10 @@ enum RandomDataType: String, CaseIterable, Hashable, Identifiable {
         case .phone: return "手机号"
         case .ipv4: return "IPv4"
         case .identityCard: return "身份证"
+        case .bankCard: return "银行卡号"
+        case .company: return "公司名称"
+        case .domain: return "网址域名"
+        case .timestamp: return "时间戳"
         case .uuid: return "UUID"
         case .password: return "强密码"
         }
@@ -332,6 +356,10 @@ enum RandomDataType: String, CaseIterable, Hashable, Identifiable {
         case .phone: return "iphone"
         case .ipv4: return "network"
         case .identityCard: return "person.badge.key"
+        case .bankCard: return "creditcard"
+        case .company: return "building.2"
+        case .domain: return "globe"
+        case .timestamp: return "clock"
         case .uuid: return "number"
         case .password: return "key.horizontal"
         }
@@ -355,6 +383,14 @@ enum RandomDataType: String, CaseIterable, Hashable, Identifiable {
             return .ipv4
         case "身份证", "身份证号", "idcard", "identitycard", "randomidcard", "随机身份证":
             return .identityCard
+        case "银行卡", "银行卡号", "bank", "bankcard", "yhk", "随机银行卡":
+            return .bankCard
+        case "公司", "公司名", "公司名称", "企业", "company", "corp", "随机公司":
+            return .company
+        case "网址", "域名", "网址域名", "domain", "site", "website", "随机网址":
+            return .domain
+        case "时间戳", "ts", "timestamp", "unix", "随机时间戳":
+            return .timestamp
         case "uuid", "guid", "随机uuid":
             return .uuid
         case "密码", "强密码", "password", "pwd", "randompassword", "随机密码":
@@ -372,9 +408,276 @@ enum RandomDataType: String, CaseIterable, Hashable, Identifiable {
         case .phone: return "手机号"
         case .ipv4: return "IP"
         case .identityCard: return "身份证"
+        case .bankCard: return "银行卡"
+        case .company: return "公司"
+        case .domain: return "网址"
+        case .timestamp: return "时间戳"
         case .uuid: return "UUID"
         case .password: return "密码"
         }
+    }
+}
+
+/// A variable the user can drop into a custom quick action template, in the
+/// style of the uTools "随机生成虚假数据" plugin: `${姓名}`, `${手机号}` or a
+/// `${/regex/}` pattern that renders one random matching string.
+struct QuickActionVariable: Hashable, Identifiable {
+    let name: String
+    let detail: String
+    let symbol: String
+    let generate: () -> String
+
+    var id: String { name }
+    var token: String { "${\(name)}" }
+
+    static func == (lhs: QuickActionVariable, rhs: QuickActionVariable) -> Bool { lhs.name == rhs.name }
+    func hash(into hasher: inout Hasher) { hasher.combine(name) }
+
+    /// Every variable resolves through the same random data generator, so a
+    /// template can mix any combination of them in one line.
+    static let all: [QuickActionVariable] = [
+        .init(name: "姓名", detail: "中文姓名", symbol: "person.text.rectangle") { RandomDataGenerator.generate(.name) },
+        .init(name: "手机号", detail: "11 位手机号", symbol: "iphone") { RandomDataGenerator.generate(.phone) },
+        .init(name: "邮箱", detail: "示例邮箱", symbol: "at") { RandomDataGenerator.generate(.email) },
+        .init(name: "地址", detail: "省市区街道门牌", symbol: "mappin.and.ellipse") { RandomDataGenerator.generate(.address) },
+        .init(name: "身份证号", detail: "校验位正确的身份证", symbol: "person.badge.key") { RandomDataGenerator.generate(.identityCard) },
+        .init(name: "银行卡号", detail: "通过 Luhn 校验", symbol: "creditcard") { RandomDataGenerator.generate(.bankCard) },
+        .init(name: "公司名称", detail: "完整企业名称", symbol: "building.2") { RandomDataGenerator.generate(.company) },
+        .init(name: "网址", detail: "示例 https 地址", symbol: "globe") { RandomDataGenerator.generate(.domain) },
+        .init(name: "域名", detail: "裸域名", symbol: "link") { RandomDataGenerator.bareDomain() },
+        .init(name: "IPv4", detail: "文档保留网段", symbol: "network") { RandomDataGenerator.generate(.ipv4) },
+        .init(name: "UUID", detail: "小写 UUID", symbol: "number") { RandomDataGenerator.generate(.uuid) },
+        .init(name: "时间戳", detail: "Unix 秒", symbol: "clock") { RandomDataGenerator.generate(.timestamp) },
+        .init(name: "日期", detail: "yyyy-MM-dd", symbol: "calendar") { RandomDataGenerator.formattedDate("yyyy-MM-dd") },
+        .init(name: "日期时间", detail: "yyyy-MM-dd HH:mm:ss", symbol: "calendar.badge.clock") { RandomDataGenerator.formattedDate("yyyy-MM-dd HH:mm:ss") },
+        .init(name: "车牌号", detail: "普通民用牌照", symbol: "car") { RandomDataGenerator.licensePlate() },
+        .init(name: "MAC地址", detail: "本地管理地址", symbol: "cable.connector") { RandomDataGenerator.macAddress() },
+        .init(name: "强密码", detail: "16 位混合字符", symbol: "key.horizontal") { RandomDataGenerator.generate(.password) },
+        .init(name: "数字", detail: "6 位数字", symbol: "number.square") { RandomDataGenerator.digits(6) },
+        .init(name: "文本", detail: "8 位随机字母", symbol: "textformat.abc") { RandomDataGenerator.letters(8) },
+        .init(name: "颜色", detail: "#RRGGBB", symbol: "paintpalette") { RandomDataGenerator.hexColor() },
+        .init(name: "省", detail: "省级行政区", symbol: "map") { RandomDataGenerator.province() },
+        .init(name: "市", detail: "地级市", symbol: "building.columns") { RandomDataGenerator.city() }
+    ]
+
+    static func named(_ name: String) -> QuickActionVariable? {
+        all.first { $0.name == name }
+    }
+}
+
+/// A variable the user defines themselves: a name plus either a list of values
+/// to pick from or a regular expression to sample.
+struct CustomQuickActionVariable: Codable, Hashable, Identifiable {
+    enum Kind: String, Codable, CaseIterable {
+        case list
+        case regex
+
+        var title: String {
+            switch self {
+            case .list: return "候选列表"
+            case .regex: return "正则"
+            }
+        }
+    }
+
+    var id: UUID
+    var name: String
+    var kind: Kind
+    /// Newline or comma separated candidates for `.list`.
+    var values: String
+    /// Pattern for `.regex`.
+    var pattern: String
+
+    init(id: UUID = UUID(), name: String, kind: Kind = .list, values: String = "", pattern: String = "") {
+        self.id = id
+        self.name = name
+        self.kind = kind
+        self.values = values
+        self.pattern = pattern
+    }
+
+    private enum CodingKeys: String, CodingKey { case id, name, kind, values, pattern }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        name = try container.decodeIfPresent(String.self, forKey: .name) ?? ""
+        kind = try container.decodeIfPresent(Kind.self, forKey: .kind) ?? .list
+        values = try container.decodeIfPresent(String.self, forKey: .values) ?? ""
+        pattern = try container.decodeIfPresent(String.self, forKey: .pattern) ?? ""
+    }
+
+    var normalizedName: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
+    var token: String { "${\(normalizedName)}" }
+
+    /// Candidates split on newlines and commas, blank entries removed.
+    var candidates: [String] {
+        values
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "，", with: "\n")
+            .replacingOccurrences(of: ",", with: "\n")
+            .split(separator: "\n")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+    }
+
+    var normalizedPattern: String { pattern.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    /// A name must stay a single `${…}` token, so braces, slashes and `$` are out.
+    var hasUsableName: Bool {
+        let value = normalizedName
+        return !value.isEmpty && value.count <= 24 &&
+            !value.contains(where: { $0 == "{" || $0 == "}" || $0 == "/" || $0 == "$" || $0.isWhitespace })
+    }
+
+    var isValid: Bool {
+        guard hasUsableName else { return false }
+        switch kind {
+        case .list: return !candidates.isEmpty
+        case .regex: return RegexSampleGenerator.generate(normalizedPattern) != nil
+        }
+    }
+
+    func generate() -> String? {
+        switch kind {
+        case .list: return candidates.randomElement()
+        case .regex: return RegexSampleGenerator.generate(normalizedPattern)
+        }
+    }
+}
+
+/// A user-defined quick action: a name, the launcher keyword that triggers it,
+/// and a template rendered with fresh random values every time.
+struct CustomQuickAction: Codable, Hashable, Identifiable {
+    var id: UUID
+    var title: String
+    var keyword: String
+    var template: String
+
+    init(id: UUID = UUID(), title: String, keyword: String, template: String) {
+        self.id = id
+        self.title = title
+        self.keyword = keyword
+        self.template = template
+    }
+
+    private enum CodingKeys: String, CodingKey { case id, title, keyword, template }
+
+    /// Backups written before custom actions existed may omit any field.
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        title = try container.decodeIfPresent(String.self, forKey: .title) ?? ""
+        keyword = try container.decodeIfPresent(String.self, forKey: .keyword) ?? ""
+        template = try container.decodeIfPresent(String.self, forKey: .template) ?? ""
+    }
+
+    /// Trimmed, non-empty identity used by every UI and validation path.
+    var normalizedTitle: String { title.trimmingCharacters(in: .whitespacesAndNewlines) }
+    var normalizedKeyword: String {
+        keyword.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+    var normalizedTemplate: String { template.trimmingCharacters(in: .whitespacesAndNewlines) }
+    var isValid: Bool { !normalizedTitle.isEmpty && !normalizedTemplate.isEmpty }
+}
+
+enum QuickActionTemplate {
+    static let maximumLength = 400
+
+    /// Names of the `${变量}` placeholders used by a template.
+    static func variableNames(in template: String) -> [String] {
+        tokens(in: template).compactMap { token in
+            guard case .variable(let name) = token else { return nil }
+            return name
+        }
+    }
+
+    /// Placeholders that cannot be resolved; the renderer keeps them verbatim
+    /// so the user sees exactly what needs fixing.
+    static func unknownVariables(in template: String,
+                                 variables: [CustomQuickActionVariable] = []) -> [String] {
+        variableNames(in: template).filter { name in
+            !variables.contains { $0.normalizedName == name } && QuickActionVariable.named(name) == nil
+        }
+    }
+
+    static func render(_ template: String,
+                       variables: [CustomQuickActionVariable] = []) -> String {
+        var output = ""
+        for token in tokens(in: template) {
+            switch token {
+            case .text(let text): output += text
+            case .variable(let name):
+                if let custom = variables.first(where: { $0.normalizedName == name }) {
+                    output += custom.generate() ?? "${\(name)}"
+                } else {
+                    output += QuickActionVariable.named(name)?.generate() ?? "${\(name)}"
+                }
+            case .regex(let pattern):
+                output += RandomDataGenerator.matching(pattern) ?? "${\(pattern)}"
+            }
+        }
+        return output
+    }
+
+    private enum Token {
+        case text(String)
+        case variable(String)
+        case regex(String)
+    }
+
+    /// `${姓名}` and `${/^1[3-9]\d{9}$/}` are placeholders; `$${` escapes one.
+    private static func tokens(in template: String) -> [Token] {
+        var tokens: [Token] = []
+        var text = ""
+        var index = template.startIndex
+        while index < template.endIndex {
+            guard template[index] == "$" else {
+                text.append(template[index])
+                index = template.index(after: index)
+                continue
+            }
+            let next = template.index(after: index)
+            // `$$` writes one literal `$`, so `$${姓名}` stays unrendered.
+            if next < template.endIndex, template[next] == "$" {
+                text.append(template[index])
+                index = template.index(after: next)
+                continue
+            }
+            guard next < template.endIndex, template[next] == "{" else {
+                text.append(template[index])
+                index = next
+                continue
+            }
+            let body = template[template.index(after: next)...]
+            // A `${/regex/}` body may itself contain `{n}` quantifiers, so the
+            // placeholder ends at the first `/}` and not at the first `}`.
+            let regexClose = body.hasPrefix("/") ? body.range(of: "/}") : nil
+            let nameEnd = body.firstIndex(of: "}")
+            guard regexClose != nil || nameEnd != nil else {
+                text.append(contentsOf: template[index...])
+                index = template.endIndex
+                break
+            }
+            if !text.isEmpty {
+                tokens.append(.text(text))
+                text = ""
+            }
+            if let regexClose {
+                let inner = String(body[body.index(after: body.startIndex)..<regexClose.lowerBound])
+                if !inner.isEmpty { tokens.append(.regex(inner)) }
+                index = regexClose.upperBound
+                continue
+            }
+            if let nameEnd {
+                let name = String(body[body.startIndex..<nameEnd])
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !name.isEmpty { tokens.append(.variable(name)) }
+                index = template.index(after: nameEnd)
+            }
+        }
+        if !text.isEmpty { tokens.append(.text(text)) }
+        return tokens
     }
 }
 
@@ -410,6 +713,11 @@ enum RandomDataGenerator {
     ]
     private static let documentationNetworks = ["192.0.2", "198.51.100", "203.0.113"]
     private static let identityRegions = ["110101", "310101", "330106", "440106", "510107"]
+    private static let bankPrefixes = ["622202", "622848", "621700", "622588", "621483"]
+    private static let companyCities = ["北京市", "上海市", "深圳市", "杭州市", "成都市", "广州市", "苏州市"]
+    private static let companyBrands = ["星河云智", "青禾数科", "远山万物", "松岚未来", "澄海织光", "知春极客", "海棠灵犀", "云杉工坊"]
+    private static let companyTypes = ["科技有限公司", "信息技术有限公司", "数字科技有限公司", "软件技术有限公司"]
+    private static let domainSubdomains = ["api", "app", "docs", "console", "studio", "portal", "cdn"]
 
     static func generate(_ type: RandomDataType) -> String {
         var generator = SystemRandomNumberGenerator()
@@ -440,11 +748,34 @@ enum RandomDataGenerator {
         case .identityCard:
             let body = identityBody(using: &generator)
             return body + identityChecksum(for: body)
+        case .bankCard:
+            let prefix = pick(bankPrefixes, using: &generator)
+            let middle = String(format: "%09d", Int.random(in: 0...999_999_999, using: &generator))
+            let partial = prefix + middle
+            return partial + luhnCheckDigit(for: partial)
+        case .company:
+            return pick(companyCities, using: &generator) +
+                pick(companyBrands, using: &generator) +
+                pick(companyTypes, using: &generator)
+        case .domain:
+            let sub = pick(domainSubdomains, using: &generator)
+            let host = pick(emailPrefixes, using: &generator)
+            return "https://\(sub).\(host)-\(Int.random(in: 10...99, using: &generator)).example.com"
+        case .timestamp:
+            let base = Int(Date().timeIntervalSince1970)
+            return String(base)
         case .uuid:
             return UUID().uuidString.lowercased()
         case .password:
             return password(using: &generator)
         }
+    }
+
+    static func isLuhnValidBankCard(_ value: String) -> Bool {
+        let digits = value.compactMap(\.wholeNumberValue)
+        guard digits.count == value.count, (16...19).contains(digits.count) else { return false }
+        let payload = String(value.dropLast())
+        return luhnCheckDigit(for: payload) == String(value.suffix(1))
     }
 
     static func isChecksumValidIdentityCard(_ value: String) -> Bool {
@@ -472,6 +803,20 @@ enum RandomDataGenerator {
         return checks[total % 11]
     }
 
+    private static func luhnCheckDigit(for partialDigits: String) -> String {
+        var sum = 0
+        for (offset, char) in partialDigits.reversed().enumerated() {
+            guard var digit = char.wholeNumberValue else { return "0" }
+            if offset % 2 == 0 {
+                digit *= 2
+                if digit > 9 { digit -= 9 }
+            }
+            sum += digit
+        }
+        let check = (10 - (sum % 10)) % 10
+        return String(check)
+    }
+
     private static func password<R: RandomNumberGenerator>(using generator: inout R) -> String {
         let lower = Array("abcdefghijkmnopqrstuvwxyz")
         let upper = Array("ABCDEFGHJKLMNPQRSTUVWXYZ")
@@ -494,6 +839,236 @@ enum RandomDataGenerator {
         using generator: inout R
     ) -> Element {
         values[Int.random(in: values.indices, using: &generator)]
+    }
+
+    static func bareDomain() -> String {
+        let host = emailPrefixes.randomElement() ?? "example"
+        return "\(host)-\(Int.random(in: 10...99)).example.com"
+    }
+
+    static func formattedDate(_ format: String) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.dateFormat = format
+        return formatter.string(from: Date())
+    }
+
+    static func digits(_ count: Int) -> String {
+        String((0..<max(1, count)).map { _ in Character(String(Int.random(in: 0...9))) })
+    }
+
+    static func letters(_ count: Int) -> String {
+        let alphabet = Array("abcdefghijkmnpqrstuvwxyz")
+        return String((0..<max(1, count)).compactMap { _ in alphabet.randomElement() })
+    }
+
+    static func hexColor() -> String {
+        let value = Int.random(in: 0...0xFF_FFFF)
+        return String(format: "#%06X", value)
+    }
+
+    static func province() -> String {
+        locations.randomElement()?.0 ?? "北京市"
+    }
+
+    static func city() -> String {
+        let names = ["北京市", "上海市", "广州市", "深圳市", "杭州市", "成都市", "南京市", "武汉市", "苏州市", "西安市"]
+        return names.randomElement() ?? "北京市"
+    }
+
+    static func licensePlate() -> String {
+        let provinces = ["京", "沪", "粤", "浙", "川", "苏", "鄂", "陕"]
+        let letters = Array("ABCDEFGHJKLMNPQRSTUVWXYZ")
+        let tail = String((0..<5).compactMap { _ in
+            Bool.random() ? letters.randomElement() : Character(String(Int.random(in: 0...9)))
+        })
+        return "\(provinces.randomElement() ?? "京")\(letters.randomElement() ?? "A")·\(tail)"
+    }
+
+    static func macAddress() -> String {
+        (0..<6).map { _ in String(format: "%02X", Int.random(in: 0...255)) }.joined(separator: ":")
+    }
+
+    /// One random string matching a regular expression, built by generating
+    /// from the pattern's own structure. Returns nil for patterns this simple
+    /// generator cannot expand, so callers can keep the placeholder visible.
+    static func matching(_ pattern: String) -> String? {
+        RegexSampleGenerator.generate(pattern)
+    }
+}
+
+/// Expands a small, well-defined subset of regular expressions into one random
+/// matching string: literals, `.`, character classes, groups, alternation,
+/// `{n}`, `{n,m}`, `?`, `+` and `*`. Anything else (anchors, back references,
+/// look-around) yields nil instead of a wrong value.
+enum RegexSampleGenerator {
+    private indirect enum Node {
+        case literal(Character)
+        case any
+        case set([Character])
+        case sequence([Node])
+        case choice([Node])
+        case repeated(Node, min: Int, max: Int)
+    }
+
+    static func generate(_ pattern: String) -> String? {
+        // Leading `^` and trailing `$` only anchor the match; a sample string
+        // is generated from the pattern body either way.
+        var body = Array(pattern)
+        if body.first == "^" { body.removeFirst() }
+        if body.last == "$" { body.removeLast() }
+        var parser = Parser(body)
+        guard let node = parser.parseChoice(), parser.isAtEnd else { return nil }
+        return render(node)
+    }
+
+    private static func render(_ node: Node) -> String {
+        switch node {
+        case .literal(let character): return String(character)
+        case .any: return String("abcdefghijkmnpqrstuvwxyz0123456789".randomElement() ?? "a")
+        case .set(let candidates): return String(candidates.randomElement() ?? "a")
+        case .sequence(let nodes): return nodes.map(render).joined()
+        case .choice(let nodes): return render(nodes.randomElement() ?? .sequence([]))
+        case .repeated(let node, let min, let max):
+            let count = Int.random(in: min...max)
+            return (0..<count).map { _ in render(node) }.joined()
+        }
+    }
+
+    private struct Parser {
+        private let characters: [Character]
+        private var index = 0
+
+        init(_ characters: [Character]) { self.characters = characters }
+
+        var isAtEnd: Bool { index >= characters.count }
+        private var current: Character? { isAtEnd ? nil : characters[index] }
+
+        mutating func parseChoice() -> Node? {
+            var options: [Node] = []
+            guard let first = parseSequence() else { return nil }
+            options.append(first)
+            while current == "|" {
+                index += 1
+                guard let next = parseSequence() else { return nil }
+                options.append(next)
+            }
+            return options.count == 1 ? options[0] : .choice(options)
+        }
+
+        private mutating func parseSequence() -> Node? {
+            var nodes: [Node] = []
+            while let character = current, character != ")", character != "|" {
+                guard let atom = parseAtom() else { return nil }
+                nodes.append(parseQuantifier(for: atom))
+            }
+            return .sequence(nodes)
+        }
+
+        private mutating func parseAtom() -> Node? {
+            guard let character = current else { return nil }
+            switch character {
+            case "(":
+                index += 1
+                // Only plain groups are supported; anything else is rejected.
+                if current == "?" { return nil }
+                guard let inner = parseChoice(), current == ")" else { return nil }
+                index += 1
+                return inner
+            case "[":
+                index += 1
+                var members: Set<Character> = []
+                var negated = false
+                if current == "^" { negated = true; index += 1 }
+                var found = false
+                while let item = current, item != "]" {
+                    if let next = characters[safe: index + 1], next == "-",
+                       let upper = characters[safe: index + 2], upper != "]" {
+                        guard let lowerScalar = item.unicodeScalars.first?.value,
+                              let upperScalar = upper.unicodeScalars.first?.value,
+                              lowerScalar <= upperScalar, upperScalar - lowerScalar <= 512 else { return nil }
+                        for value in lowerScalar...upperScalar {
+                            guard let scalar = Unicode.Scalar(value) else { return nil }
+                            members.insert(Character(scalar))
+                        }
+                        index += 3
+                    } else {
+                        members.insert(item)
+                        index += 1
+                    }
+                    found = true
+                }
+                guard found, current == "]" else { return nil }
+                index += 1
+                let candidates = negated
+                    ? Array("abcdefghijkmnpqrstuvwxyz0123456789".filter { !members.contains($0) })
+                    : Array(members)
+                return candidates.isEmpty ? nil : .set(candidates)
+            case ".":
+                index += 1
+                return .any
+            case "\\":
+                index += 1
+                guard let escaped = current else { return nil }
+                index += 1
+                switch escaped {
+                case "d": return .set(Array("0123456789"))
+                case "w": return .set(Array("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_"))
+                case "s": return .set(Array(" "))
+                default: return .literal(escaped)
+                }
+            case "^", "$":
+                return nil
+            default:
+                index += 1
+                return .literal(character)
+            }
+        }
+
+        private mutating func parseQuantifier(for node: Node) -> Node {
+            switch current {
+            case "?":
+                index += 1
+                return .repeated(node, min: 0, max: 1)
+            case "+":
+                index += 1
+                return .repeated(node, min: 1, max: 4)
+            case "*":
+                index += 1
+                return .repeated(node, min: 0, max: 4)
+            case "{":
+                let start = index
+                index += 1
+                var digits = ""
+                while let character = current, character.isNumber {
+                    digits.append(character)
+                    index += 1
+                }
+                guard let lower = Int(digits) else { index = start; return node }
+                var upper = lower
+                if current == "," {
+                    index += 1
+                    var upperDigits = ""
+                    while let character = current, character.isNumber {
+                        upperDigits.append(character)
+                        index += 1
+                    }
+                    upper = Int(upperDigits) ?? lower
+                }
+                guard current == "}", lower <= upper, upper <= 64 else { index = start; return node }
+                index += 1
+                return .repeated(node, min: min(lower, 64), max: min(upper, 64))
+            default:
+                return node
+            }
+        }
+    }
+}
+
+private extension Array {
+    subscript(safe index: Int) -> Element? {
+        indices.contains(index) ? self[index] : nil
     }
 }
 

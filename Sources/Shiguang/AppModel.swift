@@ -58,10 +58,108 @@ final class AppModel: ObservableObject {
     ) ?? .lowerCamel {
         didSet { UserDefaults.standard.set(variableNamingStyle.rawValue, forKey: "variableNamingStyle") }
     }
+    /// User-defined quick actions (uTools-style 指令): a keyword plus a template
+    /// rendered with fresh random values every time.
+    @Published var customQuickActions: [CustomQuickAction] {
+        didSet { Self.saveCustomQuickActions(customQuickActions, preferences) }
+    }
+    /// User-defined variables available to every template.
+    @Published var customQuickActionVariables: [CustomQuickActionVariable] {
+        didSet { Self.saveCustomQuickActionVariables(customQuickActionVariables, preferences) }
+    }
+    private static let customQuickActionsKey = "quickActions.custom.v1"
+    private static let customQuickActionVariablesKey = "quickActions.variables.v1"
+
+    private static func loadCustomQuickActions(_ preferences: UserDefaults) -> [CustomQuickAction] {
+        guard let data = preferences.data(forKey: customQuickActionsKey),
+              let decoded = try? JSONDecoder().decode([CustomQuickAction].self, from: data) else {
+            return []
+        }
+        return decoded.filter(\.isValid)
+    }
+
+    private static func loadCustomQuickActionVariables(_ preferences: UserDefaults) -> [CustomQuickActionVariable] {
+        guard let data = preferences.data(forKey: customQuickActionVariablesKey),
+              let decoded = try? JSONDecoder().decode([CustomQuickActionVariable].self, from: data) else {
+            return []
+        }
+        return decoded.filter(\.isValid)
+    }
+
+    private static func saveCustomQuickActions(_ actions: [CustomQuickAction], _ preferences: UserDefaults) {
+        guard let data = try? JSONEncoder().encode(actions) else { return }
+        preferences.set(data, forKey: customQuickActionsKey)
+    }
+
+    private static func saveCustomQuickActionVariables(_ variables: [CustomQuickActionVariable],
+                                                       _ preferences: UserDefaults) {
+        guard let data = try? JSONEncoder().encode(variables) else { return }
+        preferences.set(data, forKey: customQuickActionVariablesKey)
+    }
+
+    func addCustomQuickActionVariable(_ variable: CustomQuickActionVariable) {
+        guard variable.isValid,
+              !customQuickActionVariables.contains(where: { $0.normalizedName == variable.normalizedName }) else { return }
+        customQuickActionVariables.append(variable)
+    }
+
+    func updateCustomQuickActionVariable(_ variable: CustomQuickActionVariable) {
+        guard variable.isValid else { return }
+        guard let index = customQuickActionVariables.firstIndex(where: { $0.id == variable.id }) else {
+            addCustomQuickActionVariable(variable)
+            return
+        }
+        customQuickActionVariables[index] = variable
+    }
+
+    func removeCustomQuickActionVariable(id: UUID) {
+        customQuickActionVariables.removeAll { $0.id == id }
+    }
+
+    /// Renders a template with the user's own variables layered over the built-ins.
+    func renderQuickActionTemplate(_ template: String) -> String {
+        QuickActionTemplate.render(template, variables: customQuickActionVariables)
+    }
+
+    func unknownQuickActionVariables(in template: String) -> [String] {
+        QuickActionTemplate.unknownVariables(in: template, variables: customQuickActionVariables)
+    }
+
+    func addCustomQuickAction(_ action: CustomQuickAction) {
+        guard action.isValid else { return }
+        customQuickActions.append(action)
+    }
+
+    func updateCustomQuickAction(_ action: CustomQuickAction) {
+        guard action.isValid else { return }
+        guard let index = customQuickActions.firstIndex(where: { $0.id == action.id }) else {
+            addCustomQuickAction(action)
+            return
+        }
+        customQuickActions[index] = action
+    }
+
+    func removeCustomQuickAction(id: UUID) {
+        customQuickActions.removeAll { $0.id == id }
+    }
+
+    /// The custom action a launcher keyword resolves to, if any.
+    func customQuickAction(matching keyword: String) -> CustomQuickAction? {
+        let value = keyword.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !value.isEmpty else { return nil }
+        return customQuickActions.first { $0.normalizedKeyword == value }
+    }
     @Published var appLanguage: AppLanguage {
         didSet {
             preferences.set(appLanguage.rawValue, forKey: "appLanguage")
             if !isApplyingConfiguration { languageChanged?() }
+        }
+    }
+    @Published var appearanceMode: AppAppearanceMode {
+        didSet {
+            preferences.set(appearanceMode.rawValue, forKey: "appearanceMode")
+            UserDefaults.standard.set(appearanceMode.rawValue, forKey: "appearanceMode")
+            if !isApplyingConfiguration { appearanceChanged?() }
         }
     }
     @Published var showsMenuBarIcon: Bool {
@@ -170,6 +268,11 @@ final class AppModel: ObservableObject {
     var translateInstalledAppleBatch: (ImageTranslationAppleBatch) async throws -> [Int: String]? =
         AppleImageTranslation.translateIfInstalled
     var finishPendingAnnotation: (() -> Void)?
+    /// Values typed into toolbar fields (such as a size in pt) that are not
+    /// committed yet, keyed by field. SwiftUI reports that such a field lost
+    /// focus only after the click that caused it has been handled, so the
+    /// canvas commits these before a click can change the selected mark.
+    private var pendingToolbarEdits: [UUID: () -> Void] = [:]
     private(set) var captureRect: CGRect?
     @Published var autoOCR: Bool {
         didSet { preferences.set(autoOCR, forKey: "autoOCR.v2") }
@@ -238,12 +341,17 @@ final class AppModel: ObservableObject {
     var hotkeysChanged: (() -> Void)?
     var hotkeyCaptureChanged: ((Bool) -> Void)?
     var languageChanged: (() -> Void)?
+    var appearanceChanged: (() -> Void)?
     var statusItemPreferencesChanged: (() -> Void)?
     var restartApp: (() -> Void)?
     var beginRecording: ((RecordingFormat, CGRect?) -> Void)?
     var saveRecording: (() -> Void)?
     var beginScrollCapture: ((ScrollCaptureMode, CGRect?) -> Void)?
     var showClipboard: (() -> Void)?
+    var showQuickActions: (() -> Void)?
+    /// Payloads of the QR codes found in the current screenshot.
+    var showQRCodes: (([String]) -> Void)?
+    var openPreferences: (() -> Void)?
     var translateSelection: (() -> Void)?
     var didCopyCapture: (() -> Void)?
     var publishImage: (NSImage) throws -> Void = { image in
@@ -261,6 +369,45 @@ final class AppModel: ObservableObject {
 
     func setHotkeyCaptureActive(_ active: Bool) {
         hotkeyCaptureChanged?(active)
+    }
+
+    var hasDuplicateHotkeys: Bool {
+        let symbols = [
+            captureHotkey.symbol,
+            translateHotkey.symbol,
+            clipboardHotkey.symbol,
+            clipboardTranslateHotkey.symbol,
+            selectionTranslateHotkey.symbol,
+            variableNamingHotkey.symbol
+        ]
+        return Set(symbols).count != symbols.count
+    }
+
+    func resetDefaultHotkeys() {
+        isApplyingConfiguration = true
+        captureHotkey = HotkeySettings(key: "S")
+        translateHotkey = HotkeySettings(key: "T")
+        clipboardHotkey = HotkeySettings(key: "V")
+        clipboardTranslateHotkey = HotkeySettings(key: "C")
+        selectionTranslateHotkey = HotkeySettings(key: "D")
+        variableNamingHotkey = HotkeySettings(key: "X")
+        isApplyingConfiguration = false
+        hotkeysChanged?()
+    }
+
+    var isEffectiveDarkMode: Bool {
+        switch appearanceMode {
+        case .dark:
+            return true
+        case .light:
+            return false
+        case .system:
+            return NSApp?.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        }
+    }
+
+    func toggleAppearanceMode() {
+        appearanceMode = isEffectiveDarkMode ? .light : .dark
     }
     private(set) var store: HistoryStore?
     private let preferences: UserDefaults
@@ -318,6 +465,8 @@ final class AppModel: ObservableObject {
          recognizeTextBlocks: @escaping (CGImage) async throws -> [OCRTextBlock] = OCRTools.blocks(in:)) {
         self.preferences = preferences
         localAISource = preferences.string(forKey: Self.aiSourceKey).flatMap(LocalAISource.init(rawValue:))
+        customQuickActions = Self.loadCustomQuickActions(preferences)
+        customQuickActionVariables = Self.loadCustomQuickActionVariables(preferences)
         self.recognizeImage = recognizeImage
         self.recognizeTextBlocks = recognizeTextBlocks
         self.ocrTiming = ocrTiming
@@ -338,6 +487,10 @@ final class AppModel: ObservableObject {
         appLanguage = AppLanguage(
             rawValue: preferences.string(forKey: "appLanguage") ?? ""
         ) ?? .simplifiedChinese
+        appearanceMode = AppAppearanceMode(
+            rawValue: preferences.string(forKey: "appearanceMode")
+                ?? UserDefaults.standard.string(forKey: "appearanceMode") ?? ""
+        ) ?? .system
         let storedMenuBarStyle = MenuBarIconStyle(
             savedValue: preferences.string(forKey: Self.menuBarIconStyleKey) ?? ""
         ) ?? .system
@@ -413,11 +566,13 @@ final class AppModel: ObservableObject {
     /// or rebuilding the settings window before the other values have been restored.
     func performConfigurationUpdate(_ update: () -> Void) {
         let previousLanguage = appLanguage
+        let previousAppearance = appearanceMode
         isApplyingConfiguration = true
         update()
         isApplyingConfiguration = false
         hotkeysChanged?()
         statusItemPreferencesChanged?()
+        if appearanceMode != previousAppearance { appearanceChanged?() }
         if appLanguage != previousLanguage { languageChanged?() }
     }
 
@@ -946,6 +1101,25 @@ final class AppModel: ObservableObject {
         runOCR(mode: ocrMode, thenTranslate: false)
     }
 
+    /// Reads the QR codes in the screenshot and hands them to the result
+    /// window. The codes come from the original picture, not from an
+    /// in-place translation of it.
+    func recognizeQRCodes() {
+        guard !isBusy, image != nil else { return }
+        finishPendingAnnotation?()
+        restoreOriginalImage()
+        guard let cg = image?.cgImageValue else { return }
+        activity = "正在识别二维码…"
+        errorMessage = nil
+        Task { [weak self] in
+            let payloads = await Task.detached(priority: .userInitiated) { QRCodeTools.codes(in: cg) }.value
+            guard let self else { return }
+            activity = nil
+            notice = payloads.isEmpty ? "没有识别到二维码" : "识别到 \(payloads.count) 个二维码"
+            showQRCodes?(payloads)
+        }
+    }
+
     private func presentTextWorkspace(_ mode: EditorMode) {
         editorMode = mode
         hideEditor?()
@@ -1382,6 +1556,9 @@ final class AppModel: ObservableObject {
 
     func requestTranslation() {
         guard canTranslate else { return }
+        // An earlier failed attempt must not keep its alert on screen after a
+        // successful retry with another provider.
+        errorMessage = nil
         let text = sourceText.trimmingCharacters(in: .whitespacesAndNewlines)
         if editorMode != .text { presentTextWorkspace(.text) }
         var source = sourceLanguage
@@ -1464,6 +1641,7 @@ final class AppModel: ObservableObject {
         activity = nil
         translationJob = nil
         aiTranslationTask = nil
+        errorMessage = nil
         notice = job.provider == .ai
             ? "翻译完成 · 由已配置的 AI 服务处理"
             : "翻译完成 · 由 Apple 翻译在设备上处理"
@@ -1587,6 +1765,12 @@ final class AppModel: ObservableObject {
         persistCurrent()
     }
 
+    func mergeSourceLineBreaks() {
+        let merged = OCRTools.mergeLineBreaks(sourceText)
+        guard merged != sourceText else { return }
+        sourceEdited(merged)
+    }
+
     func languageEdited(source: String? = nil, target: String? = nil) {
         if let source { sourceLanguage = source }
         if let target { targetLanguage = target }
@@ -1596,11 +1780,23 @@ final class AppModel: ObservableObject {
 
     func swapTranslationLanguages() {
         guard editorMode == .text else { return }
+        let hadTranslation = !translatedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         var effectiveSource = sourceLanguage
         if effectiveSource == "auto" {
             let recognizer = NLLanguageRecognizer()
             recognizer.processString(sourceText)
             effectiveSource = recognizer.dominantLanguage?.rawValue ?? "en"
+        }
+        if effectiveSource.hasPrefix("zh-Hant") {
+            effectiveSource = "zh-Hant"
+        } else if effectiveSource.hasPrefix("zh") {
+            effectiveSource = "zh-Hans"
+        } else if let matched = LanguageChoice.targets.first(where: {
+            effectiveSource == $0.id || effectiveSource.hasPrefix("\($0.id)-")
+        }) {
+            effectiveSource = matched.id
+        } else {
+            effectiveSource = "en"
         }
         let previousTarget = targetLanguage
         sourceLanguage = previousTarget
@@ -1609,6 +1805,9 @@ final class AppModel: ObservableObject {
             : effectiveSource
         translatedText = ""
         persistCurrent()
+        if hadTranslation && canTranslate {
+            requestTranslation()
+        }
     }
 
     func addMark(_ mark: Mark) {
@@ -1639,6 +1838,20 @@ final class AppModel: ObservableObject {
         marks.remove(at: index)
         redoMarks = []
         persistCurrent()
+    }
+
+    /// Registers how to commit the value a toolbar field is holding, or
+    /// removes it (nil) once the field commits or cancels on its own.
+    func setPendingToolbarEdit(_ commit: (() -> Void)?, for field: UUID) {
+        pendingToolbarEdits[field] = commit
+    }
+
+    /// Commits every value still being typed in the toolbar into the model.
+    func finishPendingToolbarEdits() {
+        guard !pendingToolbarEdits.isEmpty else { return }
+        let commits = Array(pendingToolbarEdits.values)
+        pendingToolbarEdits.removeAll()
+        commits.forEach { $0() }
     }
 
     /// Mirrors a selected mark's style in the toolbar so its controls show, and
@@ -1696,6 +1909,22 @@ final class AppModel: ObservableObject {
         tool = toolBeforePicker == .picker ? .pointer : toolBeforePicker
     }
 
+    /// The text size ladder ⌘+ / ⌘− and the wheel walk (as in Kitty Tools):
+    /// whole steps that read well at every size instead of ±1 pt.
+    static let textFontSizeSteps: [Double] = [12, 14, 16, 20, 24, 32, 40, 56, 72]
+
+    func stepTextFontSize(_ step: Int) {
+        let range = AnnotationSizeMetrics.textSizeRange
+        let current = textFontSize
+        let next: Double
+        if step > 0 {
+            next = Self.textFontSizeSteps.first { $0 > current } ?? range.upperBound
+        } else {
+            next = Self.textFontSizeSteps.last { $0 < current } ?? range.lowerBound
+        }
+        if next != current { textFontSize = next }
+    }
+
     func undo() {
         guard !isBusy, let previous = undoMarks.popLast() else { return }
         redoMarks.append(marks)
@@ -1724,6 +1953,8 @@ final class AppModel: ObservableObject {
 
     func renderedImage() -> NSImage? {
         guard let image else { return nil }
+        // Long captures and unannotated screenshots need no second full-size copy.
+        guard !marks.isEmpty else { return image }
         return ImageRenderer.render(image, marks: marks)
     }
 

@@ -72,6 +72,19 @@ struct ConfigurationExport: Codable {
 
     struct QuickInput: Codable {
         let variableNamingStyle: String
+        /// User-defined quick actions. Optional so backups written before the
+        /// feature existed still import.
+        var customActions: [CustomQuickAction]?
+        /// User-defined template variables; absent in older backups.
+        var customVariables: [CustomQuickActionVariable]?
+
+        init(variableNamingStyle: String,
+             customActions: [CustomQuickAction]? = nil,
+             customVariables: [CustomQuickActionVariable]? = nil) {
+            self.variableNamingStyle = variableNamingStyle
+            self.customActions = customActions
+            self.customVariables = customVariables
+        }
     }
 
     struct FinderActions: Codable {

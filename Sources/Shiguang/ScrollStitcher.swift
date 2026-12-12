@@ -30,6 +30,27 @@ enum ScrollAppendResult: Equatable {
     case first, appended(Int), unchanged, backwards, noOverlap
 }
 
+struct ScrollCaptureGapRecovery {
+    let stepPixels: Int
+    let maximumSteps: Int
+    private(set) var steps = 0
+
+    init(viewportHeight: CGFloat, maximumSteps: Int = 12) {
+        stepPixels = max(24, min(80, Int(viewportHeight * 0.08)))
+        self.maximumSteps = maximumSteps
+    }
+
+    var isActive: Bool { steps > 0 }
+
+    mutating func nextScroll() -> Int? {
+        guard steps < maximumSteps else { return nil }
+        steps += 1
+        return min(stepPixels * 4, stepPixels * steps)
+    }
+
+    mutating func reset() { steps = 0 }
+}
+
 struct ScrollFrameSample {
     let width = 256
     let height: Int
@@ -246,6 +267,7 @@ struct ScrollStitcher {
 
 actor ScrollCaptureAssembler {
     private var stitcher = ScrollStitcher()
+
     func append(_ image: CGImage) throws -> (ScrollAppendResult, Int, Int, Int) {
         let result = try stitcher.append(image)
         return (result, stitcher.width, stitcher.height, stitcher.frameCount)

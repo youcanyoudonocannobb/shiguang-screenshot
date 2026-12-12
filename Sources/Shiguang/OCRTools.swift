@@ -73,6 +73,63 @@ struct OCRTable {
 }
 
 enum OCRTools {
+    static func mergeLineBreaks(_ text: String) -> String {
+        let normalized = text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        let rawLines = normalized.components(separatedBy: "\n")
+        var paragraphs: [[String]] = []
+        var current: [String] = []
+        for raw in rawLines {
+            let trimmed = raw.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty {
+                if !current.isEmpty {
+                    paragraphs.append(current)
+                    current.removeAll()
+                }
+            } else {
+                current.append(trimmed)
+            }
+        }
+        if !current.isEmpty {
+            paragraphs.append(current)
+        }
+        return paragraphs.map(joinWrappedLines).joined(separator: "\n\n")
+    }
+
+    private static func joinWrappedLines(_ lines: [String]) -> String {
+        guard var result = lines.first else { return "" }
+        for next in lines.dropFirst() {
+            guard let prevChar = result.last, let nextChar = next.first else {
+                result += next
+                continue
+            }
+            if prevChar == "-", result.count >= 2,
+               let beforeHyphen = result.dropLast().last,
+               beforeHyphen.isASCII && beforeHyphen.isLetter,
+               nextChar.isASCII && nextChar.isLowercase {
+                result.removeLast()
+                result += next
+            } else if isCJKOrFullwidth(prevChar) || isCJKOrFullwidth(nextChar) {
+                result += next
+            } else {
+                result += " " + next
+            }
+        }
+        return result
+    }
+
+    private static func isCJKOrFullwidth(_ character: Character) -> Bool {
+        guard let scalar = character.unicodeScalars.first else { return false }
+        switch scalar.value {
+        case 0x2E80...0x9FFF, 0xAC00...0xD7AF, 0xF900...0xFAFF,
+             0xFE30...0xFE4F, 0xFF00...0xFFEF, 0x20000...0x2FA1F:
+            return true
+        default:
+            return false
+        }
+    }
+
     static func blocks(in image: CGImage) async throws -> [OCRTextBlock] {
         let request = VNRecognizeTextRequest()
         request.recognitionLevel = .accurate

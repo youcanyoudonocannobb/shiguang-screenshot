@@ -7,8 +7,8 @@ struct ClipboardView: View {
     let onCopyText: (String) -> Void
     let onClose: () -> Void
     @StoredState private var confirmsClear = false
-    @StoredState private var variableInput = ""
     @StoredState private var generatedValues: [RandomDataType: String] = [:]
+    @StoredState private var customValues: [UUID: String] = [:]
     @FocusState private var searchFocused: Bool
 
     var body: some View {
@@ -29,7 +29,7 @@ struct ClipboardView: View {
         .background(Palette.background)
         .foregroundStyle(Palette.ink)
         .tint(Palette.accent)
-        .preferredColorScheme(.light)
+        .preferredColorScheme(model.appearanceMode.preferredColorScheme)
         .onAppear {
             searchFocused = history.section == .history
             seedGeneratedValues()
@@ -68,7 +68,7 @@ struct ClipboardView: View {
                     }
                 }
                 Text(history.section == .tools
-                     ? "变量命名与测试数据 · 一键复制"
+                     ? L("自定义快捷操作与测试数据 · 一键复制")
                      : (history.monitorsSystem ? "正在记录本机剪贴板" : "系统记录已暂停"))
                     .font(.system(size: 10.5))
                     .foregroundStyle(history.section == .history && !history.monitorsSystem
@@ -211,11 +211,20 @@ struct ClipboardView: View {
     private var toolsContent: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                toolsSectionTitle("变量命名", detail: "输入中文、英文或混合词组，实时转换")
-                variableNameCard
+                if !model.customQuickActions.isEmpty {
+                    HStack {
+                        toolsSectionTitle(L("自定义快捷操作"), detail: L("复制当前值，或点刷新换一个"))
+                        Spacer()
+                    }
+                    VStack(spacing: 8) {
+                        ForEach(model.customQuickActions) { action in
+                            customActionCard(action)
+                        }
+                    }
+                }
 
                 HStack {
-                    toolsSectionTitle("随机测试数据", detail: "点击卡片生成并复制，可在本地反复刷新")
+                    toolsSectionTitle(L("随机测试数据"), detail: L("复制当前值，或点刷新换一个"))
                     Spacer()
                 }
                 LazyVGrid(
@@ -234,150 +243,103 @@ struct ClipboardView: View {
         }
     }
 
-    private var variableNameCard: some View {
-        let conversion = VariableNameTransformer.convert(
-            variableInput,
-            defaultStyle: model.variableNamingStyle
-        )
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                Image(systemName: "textformat.abc.dottedunderline")
-                    .font(.system(size: 12, weight: .semibold))
+    private func customActionCard(_ action: CustomQuickAction) -> some View {
+        let value = customValues[action.id] ?? model.renderQuickActionTemplate(action.template)
+        return VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 7) {
+                Image(systemName: "wand.and.stars")
+                    .font(.system(size: 10.5, weight: .semibold))
                     .foregroundStyle(Palette.accent)
-                    .frame(width: 28, height: 28)
-                    .background(Palette.accentSoft, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                TextField("例如：xt user profile / 用户 名称", text: $variableInput)
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 12))
-                Menu {
-                    ForEach(VariableNamingStyle.allCases) { style in
-                        Button {
-                            model.variableNamingStyle = style
-                        } label: {
-                            if style == model.variableNamingStyle {
-                                Label("\(style.title) · \(style.shortcut)", systemImage: "checkmark")
-                            } else {
-                                Text("\(style.title) · \(style.shortcut)")
-                            }
-                        }
-                    }
-                } label: {
-                    HStack(spacing: 5) {
-                        Text(conversion.style.title)
-                        Text(conversion.style.shortcut)
-                            .font(.system(size: 9, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(Palette.muted)
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 8, weight: .bold))
-                            .foregroundStyle(Palette.muted)
-                    }
-                    .font(.system(size: 10.5, weight: .medium))
-                    .padding(.horizontal, 8)
-                    .frame(height: 28)
-                    .background(Palette.background, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).stroke(Palette.line))
-                }
-                .menuStyle(.borderlessButton)
-                .menuIndicator(.hidden)
-                .fixedSize()
-            }
-
-            HStack(spacing: 8) {
-                Text(conversion.value.isEmpty ? "转换结果会显示在这里" : conversion.value)
-                    .font(.system(size: 13, weight: conversion.value.isEmpty ? .regular : .medium,
-                                  design: .monospaced))
-                    .foregroundStyle(conversion.value.isEmpty ? Palette.muted : Palette.ink)
+                    .frame(width: 24, height: 24)
+                    .background(Palette.accentSoft, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                Text(action.normalizedTitle)
+                    .font(.system(size: 11, weight: .semibold))
                     .lineLimit(1)
-                    .minimumScaleFactor(0.75)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                if conversion.usedCommand {
-                    Text("命令 \(conversion.style.shortcut)")
-                        .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(Palette.accent)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 3)
-                        .background(Palette.accentSoft, in: Capsule())
+                Spacer(minLength: 4)
+                toolIconButton("arrow.clockwise", help: L("重新生成")) {
+                    customValues[action.id] = model.renderQuickActionTemplate(action.template)
                 }
-                Button {
-                    guard !conversion.value.isEmpty else { return }
-                    onCopyText(conversion.value)
-                } label: {
-                    Label("复制", systemImage: "doc.on.doc")
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .padding(.horizontal, 9)
-                        .frame(height: 27)
-                }
-                .buttonStyle(.plain)
-                .foregroundStyle(conversion.value.isEmpty ? Palette.muted : .white)
-                .background(conversion.value.isEmpty ? Palette.ink.opacity(0.06) : Palette.accent,
-                            in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                .disabled(conversion.value.isEmpty)
             }
-            .padding(.horizontal, 10)
-            .frame(height: 38)
-            .background(Palette.background, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(Palette.line))
-
+            Text(value)
+                .font(.system(size: 10.5, design: .monospaced))
+                .foregroundStyle(Palette.ink)
+                .lineLimit(2)
+                .truncationMode(.middle)
+                .frame(maxWidth: .infinity, minHeight: 28, alignment: .leading)
             HStack(spacing: 6) {
-                Image(systemName: "bolt.fill")
-                    .font(.system(size: 8))
-                    .foregroundStyle(Palette.accent)
-                Text("命令前缀")
-                    .font(.system(size: 9.5, weight: .semibold))
-                ForEach(VariableNamingStyle.allCases) { style in
-                    Text("\(style.shortcut) \(style.title)")
-                        .font(.system(size: 9, design: .monospaced))
-                        .foregroundStyle(Palette.muted)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 3)
-                        .background(Palette.ink.opacity(0.045), in: Capsule())
-                }
                 Spacer(minLength: 0)
-                Text(model.variableNamingHotkey.symbol)
-                    .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(Palette.muted)
+                toolCopyButton(value)
             }
         }
-        .padding(12)
-        .background(Palette.panel, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(Palette.line))
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Palette.panel, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).stroke(Palette.line))
     }
 
     private func randomDataCard(_ type: RandomDataType) -> some View {
+        let value = generatedValues[type]
+        return VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 7) {
+                Image(systemName: type.symbol)
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(Palette.accent)
+                    .frame(width: 24, height: 24)
+                    .background(Palette.accentSoft, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                Text(type.title)
+                    .font(.system(size: 11, weight: .semibold))
+                Spacer(minLength: 4)
+                toolIconButton("arrow.clockwise", help: "换一个\(type.title)") {
+                    generatedValues[type] = RandomDataGenerator.generate(type)
+                }
+            }
+            Text(value ?? "点击刷新生成")
+                .font(.system(size: 10.5, design: .monospaced))
+                .foregroundStyle(value == nil ? Palette.muted : Palette.ink)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            HStack(spacing: 6) {
+                Spacer(minLength: 0)
+                toolCopyButton(value ?? "")
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Palette.panel, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).stroke(Palette.line))
+    }
+
+    private func toolCopyButton(_ value: String) -> some View {
         Button {
-            let value = RandomDataGenerator.generate(type)
-            generatedValues[type] = value
+            guard !value.isEmpty else { return }
             onCopyText(value)
         } label: {
-            VStack(alignment: .leading, spacing: 7) {
-                HStack(spacing: 7) {
-                    Image(systemName: type.symbol)
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundStyle(Palette.accent)
-                        .frame(width: 24, height: 24)
-                        .background(Palette.accentSoft, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                    Text(type.title)
-                        .font(.system(size: 11, weight: .semibold))
-                    Spacer()
-                    Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundStyle(Palette.muted)
-                }
-                Text(generatedValues[type] ?? "点击生成并复制")
-                    .font(.system(size: 10.5, design: .monospaced))
-                    .foregroundStyle(generatedValues[type] == nil ? Palette.muted : Palette.ink)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .padding(10)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Palette.panel, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).stroke(Palette.line))
+            Label(L("复制"), systemImage: "doc.on.doc")
+                .font(.system(size: 10, weight: .semibold))
+                .padding(.horizontal, 8)
+                .frame(height: 24)
         }
         .buttonStyle(.plain)
-        .help("生成新的\(type.title)并复制")
-        .accessibilityLabel("生成并复制\(type.title)")
+        .foregroundStyle(value.isEmpty ? Palette.muted : .white)
+        .background(value.isEmpty ? Palette.ink.opacity(0.06) : Palette.accent,
+                    in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+        .disabled(value.isEmpty)
+        .help(L("复制当前值"))
+        .accessibilityLabel(L("复制"))
+    }
+
+    private func toolIconButton(_ symbol: String, help: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: 9.5, weight: .semibold))
+                .foregroundStyle(Palette.muted)
+                .frame(width: 22, height: 22)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(help)
+        .accessibilityLabel(help)
     }
 
     private func toolsSectionTitle(_ title: String, detail: String) -> some View {
@@ -391,9 +353,11 @@ struct ClipboardView: View {
     }
 
     private func seedGeneratedValues() {
-        guard generatedValues.isEmpty else { return }
         for type in RandomDataType.allCases {
             generatedValues[type] = RandomDataGenerator.generate(type)
+        }
+        for action in model.customQuickActions where customValues[action.id] == nil {
+            customValues[action.id] = model.renderQuickActionTemplate(action.template)
         }
     }
 
@@ -413,7 +377,7 @@ struct ClipboardView: View {
                 }
             } else {
                 HStack(spacing: 7) {
-                    keyHint(model.variableNamingHotkey.symbol, label: "打开快捷输入")
+                    keyHint(model.variableNamingHotkey.symbol, label: L("打开启动台"))
                     Spacer()
                     Text("测试数据仅用于开发与演示")
                         .font(.system(size: 9.5))
@@ -448,8 +412,8 @@ struct ClipboardView: View {
             .foregroundStyle(selected ? .white : Palette.ink)
             .padding(.horizontal, 9)
             .frame(height: 27)
-            .background(selected ? Palette.ink : Palette.panel, in: Capsule())
-            .overlay(Capsule().stroke(selected ? Palette.ink : Palette.line))
+            .background(selected ? Palette.accent : Palette.controlBg, in: Capsule())
+            .overlay(Capsule().stroke(selected ? Palette.accent : Palette.line))
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)

@@ -1,0 +1,124 @@
+import AppKit
+import SwiftUI
+
+enum QRCodeResultLayout {
+    static let width: CGFloat = 420
+    static let maxHeight: CGFloat = 360
+}
+
+struct QRCodeResultView: View {
+    @ObservedObject var model: AppModel
+    let payloads: [String]
+    let onClose: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "qrcode.viewfinder")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Palette.accent)
+                    .frame(width: 28, height: 28)
+                    .background(Palette.accentSoft, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                Text("识别到二维码")
+                    .font(.system(size: 13, weight: .semibold))
+                Spacer(minLength: 8)
+                Button(action: onClose) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(Palette.muted)
+                        .frame(width: 24, height: 24)
+                        .background(Palette.ink.opacity(0.045), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(L("关闭"))
+            }
+
+            ScrollView {
+                VStack(spacing: 6) {
+                    ForEach(Array(payloads.enumerated()), id: \.offset) { _, payload in
+                        QRCodePayloadRow(payload: payload)
+                    }
+                }
+            }
+            .frame(maxHeight: QRCodeResultLayout.maxHeight - 80)
+        }
+        .padding(13)
+        .frame(width: QRCodeResultLayout.width)
+        .background { PorcelainBarBackground(cornerRadius: 12, shadowRadius: 14, shadowY: 5) }
+        .foregroundStyle(Palette.ink)
+        .tint(Palette.accent)
+        .preferredColorScheme(model.appearanceMode.preferredColorScheme)
+        .onExitCommand(perform: onClose)
+    }
+}
+
+private struct QRCodePayloadRow: View {
+    let payload: String
+    @StoredState private var hovered = false
+
+    private var link: URL? { QRCodeTools.link(for: payload) }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            if let link {
+                Button {
+                    NSWorkspace.shared.open(link)
+                } label: {
+                    row(symbol: "safari", title: payload)
+                }
+                .buttonStyle(.plain)
+                .help(L("在浏览器中打开"))
+                .accessibilityLabel(L("在浏览器中打开") + " " + payload)
+            } else {
+                row(symbol: "text.alignleft", title: payload)
+            }
+            Button {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(payload, forType: .string)
+            } label: {
+                Image(systemName: "doc.on.doc")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(Palette.secondaryInk)
+                    .frame(width: 26, height: 26)
+                    .background(Palette.controlBg, in: RoundedRectangle(cornerRadius: 6.5, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .help(L("复制"))
+            .accessibilityLabel(L("复制"))
+        }
+        .padding(8)
+        .background(hovered ? Palette.controlHover : Palette.controlBg,
+                    in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(Palette.line, lineWidth: 1))
+        .onHover { hovered = $0 }
+    }
+
+    private func row(symbol: String, title: String) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: symbol)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(Palette.accent)
+                .frame(width: 24, height: 24)
+            Text(title)
+                .font(.system(size: 12))
+                .foregroundStyle(link == nil ? Palette.ink : Palette.accent)
+                .lineLimit(3)
+                .multilineTextAlignment(.leading)
+                .textSelection(.enabled)
+            Spacer(minLength: 0)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(Rectangle())
+    }
+}
+
+final class QRCodeResultPanel: NSPanel {
+    var onEscape: (() -> Void)?
+
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+
+    override func cancelOperation(_ sender: Any?) {
+        onEscape?()
+    }
+}

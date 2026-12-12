@@ -114,6 +114,21 @@ final class ScrollCaptureController: ObservableObject {
                 lastCandidate = try ScrollFrameSample(first)
                 let started = Date()
                 var unchangedSteps = 0
+                var gapRecovery = ScrollCaptureGapRecovery(viewportHeight: local.height)
+                var recoveringGap = false
+
+                // The controller is main-actor; read the point here so the
+                // nested function does not touch isolated state.
+                let scrollLocation = scrollPoint
+                func scroll(_ amount: Int, to target: ScrollCaptureTarget) throws {
+                    guard let event = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1,
+                                              wheel1: Int32(amount), wheel2: 0, wheel3: 0) else {
+                        throw ScrollStitchError.invalidImage
+                    }
+                    event.location = scrollLocation
+                    event.postToPid(target.processID)
+                }
+
                 while !finishRequested {
                     try Task.checkCancellation()
                     if Date().timeIntervalSince(started) > 300 {
@@ -123,7 +138,41 @@ final class ScrollCaptureController: ObservableObject {
                     let targetIsFront = NSWorkspace.shared.frontmostApplication?.processIdentifier == target.processID
                     holdKey.checkFocus(targetIsFront)
                     let heldScroll = mode == .manual && holdKey.holdingS
-                    if mode == .automatic || heldScroll {
+                    let shouldRecover = recoveringGap && (mode == .automatic || heldScroll)
+                    if shouldRecover {
+                        guard targetIsFront else {
+                            status = "请切回选中的窗口，将继续找回接点"
+                            try await Task.sleep(for: .milliseconds(250))
+                            continue
+                        }
+                        guard CGPreflightPostEventAccess() else {
+                            recoveringGap = false
+                            gapRecovery.reset()
+                            if heldScroll {
+                                holdKey.stopUntilNextPress()
+                                status = "请向上滚回一点再继续"
+                            } else {
+                                paused = true
+                                status = "自动回滚权限不可用，可结束保存或改用手动长截图"
+                            }
+                            continue
+                        }
+                        guard let amount = gapRecovery.nextScroll() else {
+                            recoveringGap = false
+                            gapRecovery.reset()
+                            if mode == .automatic {
+                                paused = true
+                                status = "仍未找到接点，请向上滚动后点击继续，或完成保存"
+                            } else {
+                                holdKey.stopUntilNextPress()
+                                status = "请向上滚回一点，再按住 S 继续"
+                            }
+                            continue
+                        }
+                        status = "滚动过快，正在小步回滚找回接点"
+                        try scroll(amount, to: target)
+                        try await Task.sleep(for: .milliseconds(350))
+                    } else if mode == .automatic || heldScroll {
                         if paused {
                             try await Task.sleep(for: .milliseconds(150))
                             continue
@@ -143,12 +192,7 @@ final class ScrollCaptureController: ObservableObject {
                             }
                             continue
                         }
-                        guard let event = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1,
-                                                  wheel1: -Int32(min(240, local.height * 0.25)), wheel2: 0, wheel3: 0) else {
-                            throw ScrollStitchError.invalidImage
-                        }
-                        event.location = scrollPoint
-                        event.postToPid(target.processID)
+                        try scroll(-Int(min(240, local.height * 0.25)), to: target)
                         try await Task.sleep(for: .milliseconds(350))
                     } else {
                         try await Task.sleep(for: .milliseconds(160))
@@ -156,8 +200,22 @@ final class ScrollCaptureController: ObservableObject {
                     if finishRequested { break }
                     let frame = try await capture()
                     let sample = try ScrollFrameSample(frame)
-                    if mode == .manual {
-                        if try await accept(frame) == .noOverlap { holdKey.stopUntilNextPress() }
+                    if mode == .manual || recoveringGap {
+                        let result = try await accept(frame)
+                        switch result {
+                        case .appended, .unchanged, .backwards:
+                            if recoveringGap {
+                                recoveringGap = false
+                                gapRecovery.reset()
+                                unchangedSteps = 0
+                                status = mode == .automatic ? "已找回接点，继续自动滚动" :
+                                    "已找回接点，继续向下滚动"
+                            }
+                        case .noOverlap:
+                            recoveringGap = true
+                        case .first:
+                            break
+                        }
                         self.lastCandidate = sample
                         continue
                     }
@@ -170,6 +228,7 @@ final class ScrollCaptureController: ObservableObject {
                             let nextSample = try ScrollFrameSample(next)
                             if let candidate = self.lastCandidate, candidate.distance(to: nextSample) < 1.3 {
                                 let result = try await accept(next)
+                                if result == .noOverlap { recoveringGap = true }
                                 unchangedSteps = result == .unchanged ? unchangedSteps + 1 : 0
                                 stable = true
                                 break
@@ -183,6 +242,7 @@ final class ScrollCaptureController: ObservableObject {
                     } else {
                         self.lastCandidate = sample
                         let result = try await accept(frame)
+                        if result == .noOverlap { recoveringGap = true }
                         unchangedSteps = result == .unchanged ? unchangedSteps + 1 : 0
                     }
                     if mode == .automatic && unchangedSteps >= 3 {
@@ -209,7 +269,6 @@ final class ScrollCaptureController: ObservableObject {
                 self.task = nil
                 let resultSize = CGSize(width: outputSize.width,
                                         height: CGFloat(image.height) * outputSize.width / CGFloat(image.width))
-                preview = NSImage(cgImage: image, size: resultSize)
                 onComplete?(NSImage(cgImage: image, size: resultSize))
             } catch is CancellationError {
                 return
@@ -267,10 +326,16 @@ final class ScrollCaptureController: ObservableObject {
         let (result, width, height, count) = try await assembler.append(frame)
         try Task.checkCancellation()
         dimensions = "\(width) × \(height)"
-        if result == .first || count > frames {
+        // Drawing the accumulated preview costs more as the page grows, so it is
+        // throttled while scrolling and always refreshed once at the end.
+        if count > frames { needsPreviewRefresh = true }
+        if result == .first || (needsPreviewRefresh &&
+            (finishing || Date().timeIntervalSince(lastPreviewAt) > 0.35)) {
             let thumbnail = try await assembler.preview()
             try Task.checkCancellation()
             preview = NSImage(cgImage: thumbnail, size: CGSize(width: thumbnail.width, height: thumbnail.height))
+            needsPreviewRefresh = false
+            lastPreviewAt = Date()
         }
         frames = count
         switch result {
@@ -285,11 +350,14 @@ final class ScrollCaptureController: ObservableObject {
         case .unchanged: break
         case .backwards: status = "正在回看已截内容，向下滚动可继续"
         case .noOverlap:
-            status = "滚动过快或画面变化，请向上滚回一点再继续"
-            if mode == .automatic { paused = true }
+            status = mode == .automatic || holdKey.holdingS ?
+                "滚动过快，准备小步回滚找回接点" : "滚动过快或画面变化，请向上滚回一点再继续"
         }
         return result
     }
+
+    private var lastPreviewAt = Date.distantPast
+    private var needsPreviewRefresh = true
 }
 
 final class ScrollCapturePanel: NSPanel {
@@ -301,32 +369,78 @@ struct ScrollCaptureStatusView: View {
     @ObservedObject var capture: ScrollCaptureController
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
-                Image(systemName: "rectangle.expand.vertical").font(.system(size: 18))
-                Text(capture.mode.title).font(.system(size: 13, weight: .semibold))
+                Image(systemName: "rectangle.expand.vertical")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(Palette.accent)
+                    .frame(width: 24, height: 24)
+                    .background(Palette.accentSoft, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                Text(capture.mode.title)
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(Palette.ink)
                 Spacer()
-                Button { capture.cancel() } label: { Image(systemName: "xmark").foregroundStyle(.red) }
-                    .buttonStyle(.plain).help("取消长截图 (Esc)").accessibilityLabel("取消长截图")
+                Text("\(capture.frames) 帧")
+                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(Palette.accent)
+                    .padding(.horizontal, 6)
+                    .frame(height: 20)
+                    .background(Palette.accentSoft, in: Capsule())
+                Button { capture.cancel() } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(Palette.danger)
+                        .frame(width: 24, height: 24)
+                        .background(Palette.controlBg, in: Circle())
+                        .overlay(Circle().stroke(Palette.line, lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+                .help("取消长截图 (Esc)")
+                .accessibilityLabel("取消长截图")
             }
-            Text("\(capture.dimensions) · \(capture.frames) 帧")
-                .font(.system(size: 11, design: .monospaced)).foregroundStyle(.white.opacity(0.7))
-            Text(capture.sourceApplication).font(.system(size: 10)).foregroundStyle(.white.opacity(0.55)).lineLimit(1)
+            if !capture.sourceApplication.isEmpty {
+                Text(capture.sourceApplication)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(Palette.muted)
+                    .lineLimit(1)
+            }
             previewView.frame(maxHeight: .infinity)
-            Text(capture.status).font(.system(size: 11)).foregroundStyle(.white.opacity(0.75))
-                .lineLimit(3).frame(height: 42, alignment: .topLeading)
             HStack {
+                Spacer()
+                Text(capture.dimensions)
+                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                    .foregroundStyle(Palette.secondaryInk)
+                Spacer()
+            }
+            Text(capture.status)
+                .font(.system(size: 11))
+                .foregroundStyle(Palette.secondaryInk)
+                .lineLimit(2)
+                .frame(minHeight: 30, alignment: .topLeading)
+            HStack(spacing: 8) {
                 if capture.mode == .automatic {
-                    Button(capture.paused ? "继续" : "暂停") { capture.togglePause() }.disabled(capture.finishing)
+                    Button(capture.paused ? "继续" : "暂停") { capture.togglePause() }
+                        .buttonStyle(QuietButton())
+                        .disabled(capture.finishing)
                 }
                 Spacer()
-                Button("完成拼接") { capture.finish() }.disabled(capture.frames < 2 || capture.finishing)
-                    .accessibilityLabel("完成长图拼接")
+                Button { capture.finish() } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "checkmark")
+                            .font(.system(size: 10.5, weight: .bold))
+                        Text("完成拼接")
+                    }
+                }
+                .buttonStyle(AccentButton())
+                .disabled(capture.frames < 2 || capture.finishing)
+                .accessibilityLabel("完成长图拼接")
             }
         }
-        .buttonStyle(.bordered).padding(12)
-        .foregroundStyle(.white).preferredColorScheme(.dark)
-        .background(Palette.overlay, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+        .padding(12)
+        .foregroundStyle(Palette.ink)
+        .tint(Palette.accent)
+        .preferredColorScheme(AppAppearanceMode.stored.preferredColorScheme)
+        .background { PorcelainBarBackground(cornerRadius: 12, shadowRadius: 12, shadowY: 4) }
     }
 
     private var previewView: some View {
@@ -338,14 +452,30 @@ struct ScrollCaptureStatusView: View {
                             .frame(width: 232, height: max(1, 232 * image.size.height / max(1, image.size.width)))
                             .accessibilityLabel("已拼接的完整长图预览")
                     } else {
-                        Text("等待画面").font(.system(size: 11)).padding(30)
+                        Text("等待画面")
+                            .font(.system(size: 11))
+                            .foregroundStyle(Palette.muted)
+                            .padding(30)
                     }
                     Color.clear.frame(height: 1).id("bottom")
                 }
             }.onChange(of: capture.frames) { _, _ in reader.scrollTo("bottom", anchor: .bottom) }
-                .background(.white.opacity(0.05))
-                .clipShape(RoundedRectangle(cornerRadius: 6))
-                .overlay(RoundedRectangle(cornerRadius: 6).stroke(.white.opacity(0.14)))
+                .background(Palette.inputBg)
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(Palette.line, lineWidth: 1))
             }
+    }
+}
+
+struct ScrollCaptureRegionBorderView: View {
+    var body: some View {
+        ZStack {
+            Rectangle()
+                .stroke(Color(nsColor: ScrollCaptureChrome.borderNSColor), lineWidth: 2)
+                .padding(1)
+            Rectangle()
+                .stroke(Color.white.opacity(0.35), lineWidth: 0.5)
+                .padding(2.25)
+        }
     }
 }

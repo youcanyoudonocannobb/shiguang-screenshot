@@ -142,7 +142,13 @@ struct ConfigurationImportChecks {
                              translate: .init(key: "T"), clipboard: .init(key: "V"),
                              clipboardTranslate: .init(key: "C"), selectionTranslate: .init(key: "D"),
                              launcher: .init(key: "Space", option: true, shift: false)),
-            quickInput: .init(variableNamingStyle: "snakeCase"),
+            quickInput: .init(variableNamingStyle: "snakeCase", customActions: [
+                .init(id: UUID(uuidString: "8E1B2C3D-0000-4000-8000-000000000002")!,
+                      title: "测试账号", keyword: "testuser", template: "${姓名} ${手机号}")
+            ], customVariables: [
+                .init(id: UUID(uuidString: "8E1B2C3D-0000-4000-8000-000000000004")!,
+                      name: "科室", kind: .list, values: "内科\n外科")
+            ]),
             finderActions: .init(coverage: "selectedFolder", selectedFolderPath: folder, menuDepth: 1,
                                  favoriteFolders: favorites, openWithApps: apps)
         ), exportedAt: Date(timeIntervalSince1970: 0), appVersion: "1.6.0", buildNumber: "60")
@@ -164,6 +170,16 @@ struct ConfigurationImportChecks {
         try require(plan.appLanguage == .japanese && plan.menuBarIconStyle == .custom, "Plan parses UI settings")
         try require(plan.aiAPI == .anthropicMessages && plan.provider == .ai && plan.namingStyle == .snakeCase,
                     "Plan parses translation and quick input enums")
+        try require(plan.customActions?.count == 1 && plan.customActions?.first?.normalizedKeyword == "testuser",
+                    "Plan parses custom quick actions")
+        try require(plan.customVariables?.count == 1 && plan.customVariables?.first?.normalizedName == "科室",
+                    "Plan parses custom variables")
+        let legacyVariables = try changed(json(original), ["settings", "quickInput", "customVariables"], nil)
+        try require(try ConfigurationImport(configuration: legacyVariables).customVariables == nil,
+                    "Backups without custom variables import and leave local variables untouched")
+        let legacy = try changed(json(original), ["settings", "quickInput", "customActions"], nil)
+        try require(try ConfigurationImport(configuration: legacy).customActions == nil,
+                    "Backups without custom quick actions import and leave local actions untouched")
         try require(plan.configuration.settings.shortcuts.capture.key == "F12", "Function key is retained")
         try require(plan.configuration.settings.general.customMenuBarIconData == original.settings.general.customMenuBarIconData,
                     "PNG custom icon survives Base64 round trip")
@@ -225,6 +241,13 @@ struct ConfigurationImportChecks {
             (["translation", "provider"], "unknown", "翻译引擎"),
             (["translation", "aiAPI"], "unknown", "AI 接口"),
             (["quickInput", "variableNamingStyle"], "unknown", "默认变量格式"),
+            (["quickInput", "customActions"], [["title": "", "template": "${姓名}"]], "自定义快捷操作"),
+            (["quickInput", "customActions"],
+             [["title": "过长", "template": String(repeating: "x", count: 401)]], "自定义快捷操作"),
+            (["quickInput", "customVariables"],
+             [["name": "坏 名字", "kind": "list", "values": "a"]], "自定义变量"),
+            (["quickInput", "customVariables"],
+             [["name": "科室", "kind": "regex", "pattern": "(?=x)"]], "自定义变量"),
             (["finderActions", "coverage"], "unknown", "操作范围"),
             (["finderActions", "menuDepth"], 0, "菜单层级"),
             (["finderActions", "menuDepth"], 3, "菜单层级"),
@@ -401,6 +424,13 @@ struct ConfigurationImportChecks {
         try require(restarted.aiAPI == .anthropicMessages && restarted.aiBaseURL == settings.translation.aiBaseURL &&
                     restarted.aiModel == settings.translation.aiModel && restarted.aiInstructions == settings.translation.aiInstructions,
                     "AI configuration persists without setting any key")
+        try require(restarted.customQuickActionVariables.count == 1 &&
+                    restarted.customQuickActionVariables.first?.candidates == ["内科", "外科"],
+                    "Custom variables persist")
+        try require(restarted.customQuickActions.count == 1 &&
+                    restarted.customQuickActions.first?.normalizedTitle == "测试账号" &&
+                    restarted.customQuickAction(matching: "TestUser")?.id == restarted.customQuickActions.first?.id,
+                    "Custom quick actions persist and resolve by keyword")
         try require(restarted.variableNamingStyle == .snakeCase && restarted.captureHotkey == settings.shortcuts.capture &&
                     restarted.translateHotkey == settings.shortcuts.translate && restarted.clipboardHotkey == settings.shortcuts.clipboard &&
                     restarted.clipboardTranslateHotkey == settings.shortcuts.clipboardTranslate &&

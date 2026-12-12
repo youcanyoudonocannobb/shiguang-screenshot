@@ -53,6 +53,22 @@ final class SelectionTranslationController: ObservableObject {
         beginTranslation()
     }
 
+    func swapLanguages() {
+        let normalizedSource: String
+        if sourceLanguage == "auto" {
+            normalizedSource = targetLanguage.hasPrefix("zh") ? "en" : "zh-Hans"
+        } else {
+            let resolved = Self.supportedLanguage(containing: sourceLanguage)
+            normalizedSource = resolved == "auto" ? (targetLanguage.hasPrefix("zh") ? "en" : "zh-Hans") : resolved
+        }
+        let nextSource = targetLanguage
+        let nextTarget = normalizedSource
+        guard nextSource != sourceLanguage || nextTarget != targetLanguage else { return }
+        sourceLanguage = nextSource
+        targetLanguage = nextTarget
+        beginTranslation()
+    }
+
     func canSelect(target: String) -> Bool {
         sourceLanguage == "auto" ||
             target == targetLanguage ||
@@ -181,10 +197,8 @@ struct SelectionTranslationView: View {
 
             Text(text)
                 .font(.system(size: 11))
-                .foregroundStyle(Palette.muted)
+                .foregroundStyle(Palette.secondaryInk)
                 .lineLimit(2)
-
-            Rectangle().fill(Palette.line).frame(height: 1)
 
             Group {
                 if controller.isLoading {
@@ -199,18 +213,23 @@ struct SelectionTranslationView: View {
                     Text(errorMessage)
                         .font(.system(size: 11))
                         .foregroundStyle(Palette.danger)
+                        .padding(10)
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 } else {
                     ScrollView {
                         Text(controller.translatedText)
-                            .font(.system(size: 14))
+                            .font(.system(size: 13.5))
+                            .foregroundStyle(Palette.ink)
                             .lineSpacing(4)
                             .textSelection(.enabled)
+                            .padding(10)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(Palette.sage, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(Palette.line, lineWidth: 1))
 
             if !controller.translatedText.isEmpty {
                 HStack {
@@ -220,21 +239,28 @@ struct SelectionTranslationView: View {
                         close()
                     } label: {
                         Label("复制译文", systemImage: "doc.on.doc")
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .padding(.horizontal, 9)
+                            .font(.system(size: 11, weight: .semibold))
+                            .padding(.horizontal, 10)
                             .frame(height: 27)
                     }
                     .buttonStyle(.plain)
                     .foregroundStyle(.white)
-                    .background(Palette.accent, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    .background(
+                        LinearGradient(colors: [Palette.accentTop, Palette.accentDeep],
+                                       startPoint: .top, endPoint: .bottom),
+                        in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    )
+                    .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .stroke(Color.white.opacity(0.16), lineWidth: 0.75))
                 }
             }
         }
         .padding(13)
         .frame(width: SelectionTranslationLayout.width, height: SelectionTranslationLayout.height)
-        .background(Palette.panel, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Palette.line))
-        .preferredColorScheme(.light)
+        .background { PorcelainBarBackground(cornerRadius: 12, shadowRadius: 14, shadowY: 5) }
+        .foregroundStyle(Palette.ink)
+        .tint(Palette.accent)
+        .preferredColorScheme(model.appearanceMode.preferredColorScheme)
         .onAppear(perform: controller.start)
         .onDisappear(perform: controller.cancel)
         .onExitCommand(perform: close)
@@ -266,10 +292,19 @@ struct SelectionTranslationView: View {
                     choices: LanguageChoice.sources
                 ) { controller.changeLanguages(source: $0) }
 
-                Image(systemName: "arrow.right")
-                    .font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(Palette.muted.opacity(0.75))
-                    .accessibilityHidden(true)
+                Button {
+                    controller.swapLanguages()
+                } label: {
+                    Image(systemName: "arrow.left.arrow.right")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(Palette.secondaryInk)
+                        .frame(width: 20, height: 20)
+                        .background(Palette.controlBg, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 5, style: .continuous).stroke(Palette.line, lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+                .help(L("交换语言"))
+                .accessibilityLabel(Text("交换语言"))
 
                 languagePicker(
                     "目标语言",
