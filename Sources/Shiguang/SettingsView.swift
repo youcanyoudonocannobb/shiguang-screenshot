@@ -769,6 +769,11 @@ private struct SettingsDetailView: View {
                         ready: true
                     )
                     serviceSidebarRow(
+                        provider: .google,
+                        title: "谷歌翻译",
+                        ready: true
+                    )
+                    serviceSidebarRow(
                         provider: .ai,
                         title: "AI 翻译服务",
                         ready: model.aiReady
@@ -782,9 +787,12 @@ private struct SettingsDetailView: View {
                 .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).stroke(Palette.line, lineWidth: 1))
 
                 VStack(spacing: 0) {
-                    if model.translationProvider == .apple {
+                    switch model.translationProvider {
+                    case .apple:
                         appleTranslationDetail
-                    } else {
+                    case .google:
+                        googleTranslationDetail
+                    case .ai:
                         aiTranslationDetail
                     }
                 }
@@ -913,6 +921,61 @@ private struct SettingsDetailView: View {
                     }
                 }
                 .buttonStyle(QuietButton())
+            }
+            .padding(16)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Palette.inputBg, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).stroke(Palette.line, lineWidth: 1))
+
+            Spacer(minLength: 0)
+        }
+        .padding(18)
+    }
+
+    private var googleTranslationDetail: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(alignment: .center) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("谷歌翻译")
+                        .font(.system(size: 15, weight: .bold))
+                    Text("Google 免费在线翻译 · 无需 API Key")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(Palette.muted)
+                }
+                Spacer()
+                activeServiceBadge
+            }
+
+            VStack(alignment: .leading, spacing: 12) {
+                Text("通过 Google 翻译在线接口处理，无需配置 API Key，支持原图翻译、划词翻译与双栏翻译。请求会自动遵循系统网络与代理设置。")
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(Palette.secondaryInk)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                HStack(spacing: 10) {
+                    Button {
+                        model.testGoogleTranslation()
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "bolt.horizontal")
+                                .font(.system(size: 10.5, weight: .semibold))
+                            Text("测试连接")
+                        }
+                    }
+                    .buttonStyle(QuietButton())
+                    .disabled(model.googleTesting)
+
+                    if model.googleTesting {
+                        ProgressView().controlSize(.small)
+                    }
+
+                    if let message = model.googleTestMessage {
+                        Text(message)
+                            .font(.system(size: 11))
+                            .foregroundStyle(Palette.secondaryInk)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
             }
             .padding(16)
             .frame(maxWidth: .infinity, alignment: .leading)

@@ -773,3 +773,17 @@
 "正在识别二维码…" = "Scanning QR codes…";
 "没有识别到二维码" = "No QR code found";
 "在浏览器中打开" = "Open in browser";
+"谷歌翻译" = "Google Translate";
+"Google 免费在线翻译 · 无需 API Key" = "Free online Google Translate · No API key needed";
+"通过 Google 翻译在线接口处理，无需配置 API Key，支持原图翻译、划词翻译与双栏翻译。请求会自动遵循系统网络与代理设置。" = "Translates online via Google Translate with no API key required. Supports image, selection, and dual-pane translation, and follows your system network and proxy settings.";
+"正在使用谷歌翻译…" = "Translating with Google Translate…";
+"正在连接谷歌翻译…" = "Connecting to Google Translate…";
+"连接成功 · 返回" = "Connected · Returned ";
+"翻译完成 · 由谷歌翻译处理" = "Translated with Google Translate";
+"谷歌翻译等待超时。请检查网络连接或代理设置后重试。" = "Google Translate timed out. Check your network or proxy settings and try again.";
+"谷歌翻译未完成：" = "Google Translate failed: ";
+"请检查网络连接或系统代理设置后重试。" = "Check your network or system proxy settings and try again.";
+"谷歌翻译暂时限流，请稍后重试或切换网络节点。" = "Google Translate is temporarily rate-limiting requests. Try again shortly or switch network routes.";
+"谷歌翻译返回了无法识别的数据，请检查网络连接或稍后重试。" = "Google Translate returned an unrecognized response. Check your network and try again.";
+"谷歌翻译没有返回译文，请稍后重试。" = "Google Translate returned no translation. Please try again.";
+"谷歌翻译请求失败（HTTP %d）。" = "Google Translate request failed (HTTP %d).";

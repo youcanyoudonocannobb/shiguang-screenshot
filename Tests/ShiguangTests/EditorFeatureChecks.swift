@@ -1467,6 +1467,35 @@ struct EditorFeatureChecks {
                     "A shortcut without a modifier must be rejected")
         try require(HotkeySettings.parseInput("⌥⇧KK") == nil,
                     "A shortcut must contain exactly one letter key")
+
+        try require(HotkeySettings.shouldCaptureLiveKeyEvent(keyCode: 49, modifiers: [.shift]),
+                    "Shift+Space must be captured live in shortcut fields")
+        try require(HotkeySettings.shouldCaptureLiveKeyEvent(keyCode: 122, modifiers: [.shift]),
+                    "Shift+F1 must be captured live in shortcut fields")
+        try require(!HotkeySettings.shouldCaptureLiveKeyEvent(keyCode: 1, modifiers: [.shift]),
+                    "Shift+S must still pass through for manual typing in shortcut fields")
+        try require(!HotkeySettings.shouldCaptureLiveKeyEvent(keyCode: 24, modifiers: [.shift]),
+                    "Shift+= (+) must still pass through for manual notation typing")
+        try require(!HotkeySettings.shouldCaptureLiveKeyEvent(keyCode: 123, modifiers: [.shift]),
+                    "Shift+LeftArrow must still pass through for text selection")
+        try require(!HotkeySettings.shouldCaptureLiveKeyEvent(keyCode: 49, modifiers: []),
+                    "Plain Space without modifiers must not be captured as a shortcut")
+
+        let shiftSpace = try requireValue(
+            HotkeySettings.fromKeyEvent(keyCode: 49, modifiers: [.shift]),
+            "Shift+Space must produce a valid hotkey"
+        )
+        try require(shiftSpace.isValid && shiftSpace.key == "Space" &&
+                    shiftSpace.shift && !shiftSpace.option && !shiftSpace.control && !shiftSpace.command &&
+                    shiftSpace.keyCode == 49 && shiftSpace.symbol == "⇧SPACE" &&
+                    shiftSpace.menuKeyEquivalent == " ",
+                    "Shift+Space metadata mismatch: \(shiftSpace)")
+        for notation in ["shift+space", "Shift + Space", "⇧SPACE", "shift+空格", "shift + 空格", "shift＋空格", "⇧空格", "shift+spacebar"] {
+            let parsed = try requireValue(HotkeySettings.parseInput(notation),
+                                          "Manual notation '\(notation)' must parse as Shift+Space")
+            try require(parsed == shiftSpace,
+                        "Manual notation '\(notation)' must match live Shift+Space capture: \(parsed)")
+        }
     }
 
     static func ocrCopyClosesAfterSuccess() async throws {
@@ -3487,6 +3516,136 @@ struct EditorFeatureChecks {
                     "Expanding near bottom of screen must clamp above dock/screen bottom: \(clampedExpanded)")
     }
 
+    @MainActor
+    static func launcherApplicationOpenChecks() throws {
+        let selfApp = LauncherEntry(
+            kind: .application,
+            title: "NookBox",
+            subtitle: "/Applications",
+            url: URL(fileURLWithPath: "/Applications/NookBox.app")
+        )
+        let otherApp = LauncherEntry(
+            kind: .application,
+            title: "OtherApp",
+            subtitle: "/Applications",
+            url: URL(fileURLWithPath: "/Applications/OtherApp.app")
+        )
+        try require(
+            LauncherAction.isCurrentApplication(
+                selfApp,
+                currentBundleURL: URL(fileURLWithPath: "/Applications/NookBox.app"),
+                currentBundleIdentifier: "dev.shiguang.screenshot"
+            ),
+            "Launcher must recognize opening the current NookBox bundle"
+        )
+        try require(
+            !LauncherAction.isCurrentApplication(
+                otherApp,
+                currentBundleURL: URL(fileURLWithPath: "/Applications/NookBox.app"),
+                currentBundleIdentifier: "dev.shiguang.screenshot"
+            ),
+            "Other applications must not be treated as the current app"
+        )
+        let missingApp = LauncherEntry(
+            kind: .application,
+            title: "MissingApp",
+            subtitle: "/tmp",
+            url: URL(fileURLWithPath: "/tmp/nonexistent-nookbox-app-\(UUID().uuidString).app")
+        )
+        try require(LauncherAction.open(missingApp) != nil,
+                    "Opening a nonexistent application bundle must report an error")
+    }
+
+    static func googleTranslationServiceChecks() async throws {
+        try require(GoogleTranslationService.languageCode(for: "auto") == "auto",
+                    "Auto source language must stay auto")
+        try require(GoogleTranslationService.languageCode(for: "zh-Hans") == "zh-CN",
+                    "Simplified Chinese must map to zh-CN")
+        try require(GoogleTranslationService.languageCode(for: "zh-Hant") == "zh-TW",
+                    "Traditional Chinese must map to zh-TW")
+        try require(GoogleTranslationService.languageCode(for: "en-US") == "en",
+                    "English region tags must normalize to en")
+        try require(GoogleTranslationService.languageCode(for: "ja") == "ja",
+                    "Japanese must map to ja")
+        try require(GoogleTranslationService.formEncoded("a+b&c=d") == "a%2Bb%26c%3Dd",
+                    "Form encoding must escape +, &, and =")
+        let split = GoogleTranslationService.chunks(for: "line1\nline2\nline3", maxLength: 8)
+        try require(split.joined() == "line1\nline2\nline3" && split.count > 1,
+                    "Long text chunking must preserve exact content when rejoined")
+
+        try require(
+            GoogleTranslationService.parseTranslateTResponse(Data(#"["你好","世界"]"#.utf8), expectedCount: 2) == ["你好", "世界"],
+            "Explicit-source translate_a/t array must parse"
+        )
+        try require(
+            GoogleTranslationService.parseTranslateTResponse(Data(#"[["你好","en"],["世界","en"]]"#.utf8), expectedCount: 2) == ["你好", "世界"],
+            "Auto-source translate_a/t tuple array must parse"
+        )
+        try require(
+            GoogleTranslationService.parseTranslateSingleResponse(
+                Data(#"[[["第一句。","First. ",null,null,3],["第二句！","Second!",null,null,3]],null,"en"]"#.utf8)
+            ) == "第一句。第二句！",
+            "translate_a/single must concatenate every translated sentence"
+        )
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockAIURLProtocol.self]
+        let session = URLSession(configuration: config)
+        let service = GoogleTranslationService(session: session)
+
+        // 1. Primary endpoint fails with 429 captcha -> falls back cleanly to translate_a/single
+        var seenHosts: [String] = []
+        MockAIURLProtocol.handler = { request in
+            let host = request.url?.host ?? ""
+            seenHosts.append(host)
+            if host == "clients5.google.com" {
+                return (429, Data("<html><title>Sorry...</title></html>".utf8))
+            }
+            return (200, Data(#"[[["你好世界","Hello world",null,null,10]],null,"en"]"#.utf8))
+        }
+        defer { MockAIURLProtocol.handler = nil }
+        let fallbackResult = try await service.translate(text: "Hello world", source: "auto", target: "zh-Hans")
+        try require(fallbackResult == "你好世界" &&
+                    seenHosts == ["clients5.google.com", "translate.googleapis.com"],
+                    "Rate-limited primary endpoint must fall back to translate_a/single: \(seenHosts)")
+
+        // 2. Batch translation sends one request and maps every item in order
+        var batchRequests = 0
+        MockAIURLProtocol.handler = { _ in
+            batchRequests += 1
+            return (200, Data(#"["设置","取消"]"#.utf8))
+        }
+        let batch = try await service.translateBatch(["Settings", "Cancel"], source: "en", target: "zh-Hans")
+        try require(batch == ["设置", "取消"] && batchRequests == 1,
+                    "Batch Google translation must translate items in one request: \(batch)")
+
+        // 3. AppModel integrates .google provider cleanly
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let suite = "Shiguang.GoogleModel.\(UUID())"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let model = await MainActor.run {
+            let m = AppModel(historyDirectory: folder, preferences: defaults)
+            m.googleTranslationService = service
+            m.translationProvider = .google
+            m.sourceLanguage = "en"
+            m.targetLanguage = "zh-Hans"
+            m.sourceText = "Hello"
+            return m
+        }
+        MockAIURLProtocol.handler = { _ in (200, Data(#"["你好"]"#.utf8)) }
+        await MainActor.run { model.requestTranslation() }
+        for _ in 0..<40 {
+            let done = await MainActor.run { !model.translatedText.isEmpty && model.translationJob == nil }
+            if done { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let translated = await MainActor.run { (model.translatedText, model.errorMessage) }
+        try require(translated.0 == "你好" && translated.1 == nil,
+                    "AppModel with .google provider must populate translatedText: \(translated)")
+    }
+
     static func main() async {
         var checks: [(String, () async throws -> Void)] = [
             ("legacy_history_and_text_roundtrip", legacyMarks),
@@ -3546,7 +3705,9 @@ struct EditorFeatureChecks {
             ("utools_launcher_color_timestamp_and_variable_styles", utoolsLauncherEnhancements),
             ("msnip_line_merge_appearance_and_hotkey_checks", msnipFeatureParityChecks),
             ("toolbox_json_syntax_highlighting_and_search", toolboxJSONSyntaxAndSearch),
-            ("launcher_window_drag_anchor_and_resize_geometry", launcherWindowDragGeometryChecks)
+            ("launcher_window_drag_anchor_and_resize_geometry", launcherWindowDragGeometryChecks),
+            ("launcher_application_open_checks", launcherApplicationOpenChecks),
+            ("google_translation_service_and_fallback", googleTranslationServiceChecks)
         ]
         if !ProcessInfo.processInfo.arguments.contains("--skip-video") { checks.append(("playable_mp4_and_animated_gif_export", movieAndGIF)) }
         var failures = 0

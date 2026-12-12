@@ -91,6 +91,39 @@ struct HotkeySettings: Codable, Equatable {
     private static let keyCodes: [String: UInt32] = Dictionary(
         uniqueKeysWithValues: keyNames.map { (String($0.value).uppercased(), UInt32($0.key)) }
     )
+    /// Non-typing keys that are safe to capture with Shift alone while a
+    /// shortcut text field is focused (unlike Shift+letter or Shift+=, which
+    /// are needed to type manual notation such as "Option+Shift+S").
+    private static let shiftOnlyCapturableKeyCodes: Set<UInt16> = [
+        49, // Space
+        53, // Esc
+        79, 80, 96, 97, 98, 99, 100, 101, 103, 105, 106, 107, 109, 111, 113, 118, 120, 122 // F1-F19
+    ]
+    private static let inputKeyAliases: [String: String] = [
+        "空格": "SPACE",
+        "空格键": "SPACE",
+        "spacebar": "SPACE",
+        "␣": "SPACE",
+        "回车": "↩",
+        "enter": "↩",
+        "return": "↩",
+        "tab": "⇥",
+        "制表符": "⇥",
+        "escape": "ESC",
+        "退格": "⌫",
+        "backspace": "⌫",
+        "delete": "⌫"
+    ]
+
+    /// Returns whether a live keyDown inside a shortcut recorder field should
+    /// be captured as a hotkey rather than passed through for manual typing.
+    static func shouldCaptureLiveKeyEvent(keyCode: UInt16, modifiers: NSEvent.ModifierFlags) -> Bool {
+        let flags = modifiers.intersection([.command, .option, .control, .shift])
+        if flags.contains(.option) || flags.contains(.control) || flags.contains(.command) {
+            return true
+        }
+        return flags == .shift && shiftOnlyCapturableKeyCodes.contains(keyCode)
+    }
 
     static func fromKeyEvent(keyCode: UInt16, modifiers: NSEvent.ModifierFlags) -> HotkeySettings? {
         let flags = modifiers.intersection([.command, .option, .control, .shift])
@@ -111,7 +144,7 @@ struct HotkeySettings: Codable, Equatable {
         guard !normalized.isEmpty else { return nil }
 
         let tokens = Set(normalized
-            .split(whereSeparator: { "+-—– ".contains($0) })
+            .split(whereSeparator: { "+＋-—– \u{3000}".contains($0) })
             .map(String.init))
         let control = normalized.contains("⌃") || normalized.contains("control") ||
             tokens.contains("ctrl")
@@ -124,11 +157,11 @@ struct HotkeySettings: Codable, Equatable {
 
         var remaining = normalized
         for removable in ["control", "ctrl", "option", "opt", "alt", "shift",
-                          "command", "cmd", "⌃", "⌥", "⇧", "⌘", "+", "-", "—", "–", " "] {
+                          "command", "cmd", "⌃", "⌥", "⇧", "⌘", "+", "＋", "-", "—", "–", " ", "\u{3000}"] {
             remaining = remaining.replacingOccurrences(of: removable, with: "")
         }
-        let key = remaining.uppercased()
-        guard keyCodes[key] != nil else { return nil }
-        return HotkeySettings(key: key, option: option, shift: shift, control: control, command: command)
+        let key = inputKeyAliases[remaining] ?? remaining.uppercased()
+        guard let code = keyCodes[key], let canonicalKey = keyNames[UInt16(code)] else { return nil }
+        return HotkeySettings(key: canonicalKey, option: option, shift: shift, control: control, command: command)
     }
 }

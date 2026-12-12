@@ -11,7 +11,7 @@ struct TextWorkspaceView: View {
 
     private var providerOptions: [MSnipSegmentOption<TranslationProvider>] {
         TranslationProvider.allCases.map { item in
-            MSnipSegmentOption(id: item, title: item == .apple ? "Apple 翻译" : "AI 翻译", symbol: item.symbol)
+            MSnipSegmentOption(id: item, title: item.titleKey, symbol: item.symbol)
         }
     }
 

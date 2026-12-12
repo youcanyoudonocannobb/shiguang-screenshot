@@ -172,7 +172,7 @@ struct QuickToolView: View {
     /// was opened from. Falls back to a plain copy when there is no text field.
     let onInsert: (String) -> String?
     /// Closes the launcher. `restoreFocus` is false when the launcher handed
-    /// off to another NookBox window that should keep the focus.
+    /// off focus to another window or launched an external app/file/folder.
     let onClose: (_ restoreFocus: Bool) -> Void
     let onHeightChange: (CGFloat) -> Void
 
@@ -1248,10 +1248,15 @@ struct QuickToolView: View {
         guard let selectedRow else { return }
         switch selectedRow {
         case .entry(let entry):
-            if let error = LauncherAction.open(entry) {
+            if LauncherAction.isCurrentApplication(entry) {
+                onClose(false)
+                model.showWorkspace?()
+            } else if let error = LauncherAction.open(entry) {
                 errorMessage = error
             } else {
-                onClose(true)
+                // Hand off focus to the newly opened app/file/folder instead
+                // of reactivating the previous app behind it.
+                onClose(false)
             }
         case .command(let command):
             // A bare variable command (`xt`) waits for its argument instead of copying.

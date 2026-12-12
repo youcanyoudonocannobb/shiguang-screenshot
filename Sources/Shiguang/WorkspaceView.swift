@@ -243,8 +243,9 @@ private final class HotkeyCaptureCoordinator: ObservableObject {
             }
 
             // Plain typing (including Shift for capitals) remains available for
-            // manual notation such as "option+shift+s".
-            guard flags.contains(.option) || flags.contains(.control) || flags.contains(.command) else {
+            // manual notation such as "option+shift+s", while non-typing Shift
+            // combinations like Shift+Space are captured immediately.
+            guard HotkeySettings.shouldCaptureLiveKeyEvent(keyCode: event.keyCode, modifiers: flags) else {
                 return event
             }
             guard let captured = HotkeySettings.fromKeyEvent(keyCode: event.keyCode, modifiers: flags) else {

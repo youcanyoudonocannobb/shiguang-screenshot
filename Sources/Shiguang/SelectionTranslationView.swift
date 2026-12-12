@@ -83,7 +83,8 @@ final class SelectionTranslationController: ObservableObject {
         errorMessage = nil
         isLoading = true
 
-        if provider == .apple {
+        switch provider {
+        case .apple:
             var previousConfiguration = appleConfiguration
             appleConfiguration = nil
             previousConfiguration?.invalidate()
@@ -92,7 +93,9 @@ final class SelectionTranslationController: ObservableObject {
                 source: source,
                 target: Locale.Language(identifier: targetLanguage)
             )
-        } else {
+        case .google:
+            translateWithGoogle()
+        case .ai:
             translateWithAI()
         }
     }
@@ -117,6 +120,32 @@ final class SelectionTranslationController: ObservableObject {
         aiTask?.cancel()
         aiTask = nil
         appleConfiguration = nil
+    }
+
+    private func translateWithGoogle() {
+        let generation = requestGeneration
+        let source = sourceLanguage
+        let target = targetLanguage
+        let service = model.googleTranslationService
+        aiTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let result = try await service.translate(
+                    text: text,
+                    source: source,
+                    target: target
+                )
+                guard !Task.isCancelled, generation == requestGeneration else { return }
+                translatedText = result
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled, generation == requestGeneration else { return }
+                errorMessage = error.localizedDescription
+            }
+            guard generation == requestGeneration else { return }
+            isLoading = false
+        }
     }
 
     private func translateWithAI() {

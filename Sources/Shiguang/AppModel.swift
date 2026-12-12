@@ -220,6 +220,8 @@ final class AppModel: ObservableObject {
     }
     @Published var aiTesting = false
     @Published var aiTestMessage: String?
+    @Published var googleTesting = false
+    @Published var googleTestMessage: String?
     @Published var marks: [Mark] = []
     @Published var tool: MarkTool = .pointer {
         didSet { if tool == .picker, oldValue != .picker { toolBeforePicker = oldValue } }
@@ -263,6 +265,7 @@ final class AppModel: ObservableObject {
     @Published private(set) var imageTranslationFeedback: String?
     @Published private(set) var isTranslatingImage = false
     var imageTranslationService = AITranslationService()
+    var googleTranslationService = GoogleTranslationService()
     /// Translates with installed Apple languages without a view; nil sends
     /// the batch to the toolbar, which can also offer a language download.
     var translateInstalledAppleBatch: (ImageTranslationAppleBatch) async throws -> [Int: String]? =
@@ -426,6 +429,7 @@ final class AppModel: ObservableObject {
     private var translationWatchdog: Task<Void, Never>?
     private var aiTranslationTask: Task<Void, Never>?
     private var aiTestTask: Task<Void, Never>?
+    private var googleTestTask: Task<Void, Never>?
     private var aiModelFetchTask: Task<Void, Never>?
     private var aiKeyLoadTask: Task<Void, Never>?
     private var aiKeySaveTask: Task<Void, Never>?
@@ -1240,7 +1244,8 @@ final class AppModel: ObservableObject {
                 return
             }
             var translations: [Int: String] = [:]
-            if provider == .ai {
+            switch provider {
+            case .ai:
                 let items = plan.groups.flatMap(\.indices).sorted()
                     .map { ImageTranslationItem(index: $0, text: segments[$0].text) }
                 let output = try await ImageTranslationAI.translate(
@@ -1249,7 +1254,18 @@ final class AppModel: ObservableObject {
                 try ensureImageTranslationRun(runID)
                 applyDetectedAIAPI(output.api)
                 translations = output.translations
-            } else {
+            case .google:
+                let items = plan.groups.flatMap(\.indices).sorted()
+                    .map { ImageTranslationItem(index: $0, text: segments[$0].text) }
+                let source = plan.groups.count == 1 ? plan.groups[0].source : "auto"
+                let output = try await googleTranslationService.translateBatch(
+                    items.map(\.text), source: source, target: plan.target
+                )
+                try ensureImageTranslationRun(runID)
+                for (item, translated) in zip(items, output) {
+                    translations[item.index] = translated.components(separatedBy: .newlines).joined(separator: " ")
+                }
+            case .apple:
                 // Apple Translation takes one source language per session.
                 var failure: Error?
                 for group in plan.groups {
@@ -1589,9 +1605,14 @@ final class AppModel: ObservableObject {
                 return
             }
         }
-        activity = provider == .ai
-            ? "正在使用 \(aiAPI.title) 翻译 · \(aiModel)"
-            : "正在翻译 · 首次使用可能需要下载语言包"
+        switch provider {
+        case .ai:
+            activity = "正在使用 \(aiAPI.title) 翻译 · \(aiModel)"
+        case .google:
+            activity = L("正在使用谷歌翻译…")
+        case .apple:
+            activity = "正在翻译 · 首次使用可能需要下载语言包"
+        }
         let job = TranslationJob(documentID: selectedID, text: text,
                                  source: source, target: target, provider: provider)
         translationJob = job
@@ -1599,12 +1620,38 @@ final class AppModel: ObservableObject {
             do { try await Task.sleep(for: .seconds(120)) } catch { return }
             guard translationJob?.id == job.id else { return }
             cancelTranslation()
-            errorMessage = job.provider == .ai
-                ? "AI 翻译等待超时。请检查网络、接口地址和模型状态后重试。"
-                : "系统翻译服务等待超时。若正在下载语言包，请等待下载完成后重试。"
+            switch job.provider {
+            case .ai:
+                errorMessage = "AI 翻译等待超时。请检查网络、接口地址和模型状态后重试。"
+            case .google:
+                errorMessage = L("谷歌翻译等待超时。请检查网络连接或代理设置后重试。")
+            case .apple:
+                errorMessage = "系统翻译服务等待超时。若正在下载语言包，请等待下载完成后重试。"
+            }
         }
         if provider == .ai {
             startAITranslation(job)
+        } else if provider == .google {
+            startGoogleTranslation(job)
+        }
+    }
+
+    private func startGoogleTranslation(_ job: TranslationJob) {
+        aiTranslationTask?.cancel()
+        let service = googleTranslationService
+        aiTranslationTask = Task { [weak self] in
+            do {
+                let translated = try await service.translate(
+                    text: job.text,
+                    source: job.source,
+                    target: job.target
+                )
+                guard !Task.isCancelled else { return }
+                self?.finishTranslation(job, text: translated)
+            } catch {
+                guard !Task.isCancelled else { return }
+                self?.failTranslation(job, error: error)
+            }
         }
     }
 
@@ -1642,9 +1689,14 @@ final class AppModel: ObservableObject {
         translationJob = nil
         aiTranslationTask = nil
         errorMessage = nil
-        notice = job.provider == .ai
-            ? "翻译完成 · 由已配置的 AI 服务处理"
-            : "翻译完成 · 由 Apple 翻译在设备上处理"
+        switch job.provider {
+        case .ai:
+            notice = "翻译完成 · 由已配置的 AI 服务处理"
+        case .google:
+            notice = L("翻译完成 · 由谷歌翻译处理")
+        case .apple:
+            notice = "翻译完成 · 由 Apple 翻译在设备上处理"
+        }
         persistCurrent()
     }
 
@@ -1658,9 +1710,14 @@ final class AppModel: ObservableObject {
         if error is CancellationError || (cocoaError.domain == NSCocoaErrorDomain && cocoaError.code == NSUserCancelledError) {
             notice = "翻译已取消。"
         } else {
-            errorMessage = job.provider == .ai
-                ? "AI 翻译未完成：\(error.localizedDescription)\n请检查接口地址、模型、API Key 和网络连接。"
-                : "翻译未完成：\(error.localizedDescription)\n首次使用请联网下载语言包，并确认系统支持所选语言。"
+            switch job.provider {
+            case .ai:
+                errorMessage = "AI 翻译未完成：\(error.localizedDescription)\n请检查接口地址、模型、API Key 和网络连接。"
+            case .google:
+                errorMessage = "\(L("谷歌翻译未完成："))\(error.localizedDescription)\n\(L("请检查网络连接或系统代理设置后重试。"))"
+            case .apple:
+                errorMessage = "翻译未完成：\(error.localizedDescription)\n首次使用请联网下载语言包，并确认系统支持所选语言。"
+            }
         }
     }
 
@@ -1707,6 +1764,30 @@ final class AppModel: ObservableObject {
                 guard !Task.isCancelled else { return }
                 self?.aiTesting = false
                 self?.aiTestMessage = error.localizedDescription
+            }
+        }
+    }
+
+    func testGoogleTranslation() {
+        guard !googleTesting else { return }
+        googleTesting = true
+        googleTestMessage = L("正在连接谷歌翻译…")
+        let service = googleTranslationService
+        googleTestTask?.cancel()
+        googleTestTask = Task { [weak self] in
+            do {
+                let translated = try await service.translate(
+                    text: "Hello",
+                    source: "en",
+                    target: "zh-Hans"
+                )
+                guard !Task.isCancelled else { return }
+                self?.googleTesting = false
+                self?.googleTestMessage = "\(L("连接成功 · 返回"))“\(translated.prefix(24))”"
+            } catch {
+                guard !Task.isCancelled else { return }
+                self?.googleTesting = false
+                self?.googleTestMessage = error.localizedDescription
             }
         }
     }

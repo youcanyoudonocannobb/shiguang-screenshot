@@ -3,20 +3,25 @@ import CryptoKit
 
 enum TranslationProvider: String, Codable, CaseIterable, Identifiable {
     case apple
+    case google
     case ai
 
     var id: String { rawValue }
 
-    var title: String {
+    var titleKey: String {
         switch self {
-        case .apple: return L("Apple 翻译")
-        case .ai: return L("AI 翻译")
+        case .apple: return "Apple 翻译"
+        case .google: return "谷歌翻译"
+        case .ai: return "AI 翻译"
         }
     }
+
+    var title: String { L(titleKey) }
 
     var symbol: String {
         switch self {
         case .apple: return "apple.logo"
+        case .google: return "globe"
         case .ai: return "sparkles"
         }
     }

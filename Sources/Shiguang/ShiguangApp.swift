@@ -89,6 +89,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private var qrCodePanel: QRCodeResultPanel?
     private var selectionReadTask: Task<Void, Never>?
     private var selectionTranslationReturnApplication: NSRunningApplication?
+    private var pendingAutoPasteTask: Task<Void, Never>?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Read this first: the open-application event is only current while
@@ -188,6 +189,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             }
             if let clipboardWindow = self.clipboardWindow, clipboardWindow.isVisible,
                event.window === clipboardWindow, clipboardWindow.attachedSheet == nil {
+                if let textView = clipboardWindow.firstResponder as? NSTextView, textView.hasMarkedText() {
+                    return event
+                }
                 switch event.keyCode {
                 case 53: self.closeClipboardWindow(); return nil
                 case 125: self.clipboard.moveSelection(1); return nil
@@ -303,6 +307,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     func applicationWillTerminate(_ notification: Notification) {
         clipboard.stop()
+        pendingAutoPasteTask?.cancel()
         regionAction?.cancel()
         captureController?.cancel()
         scrollCapture?.onCancel = nil
@@ -398,6 +403,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         if let returnWindow, returnWindow.isVisible {
             returnWindow.makeKeyAndOrderFront(nil)
         } else if let application, application.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+            NSApp.yieldActivation(to: application)
             application.activate(options: [])
         }
     }
@@ -613,6 +619,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             closeQuickToolWindow()
             return
         }
+        pendingAutoPasteTask?.cancel()
         if captureController?.isActive == true { captureController?.cancelByUser() }
         let ownPID = ProcessInfo.processInfo.processIdentifier
         let front = NSWorkspace.shared.frontmostApplication
@@ -768,11 +775,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     private func closeQuickToolWindow(restoringFocus: Bool = true) {
-        quickToolWindow?.orderOut(nil)
-        window?.orderOut(nil)
-        if restoringFocus { restoreFocus(to: quickToolReturnWindow, or: quickToolReturnApplication) }
+        let returnWindow = quickToolReturnWindow
+        let returnApplication = quickToolReturnApplication
         quickToolReturnApplication = nil
         quickToolReturnWindow = nil
+        if restoringFocus { restoreFocus(to: returnWindow, or: returnApplication) }
+        quickToolWindow?.orderOut(nil)
+        window?.orderOut(nil)
     }
 
     /// Copies a launcher result and pastes it where the user was typing. The
@@ -784,43 +793,77 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         } catch {
             return error.localizedDescription
         }
-        let ownPID = ProcessInfo.processInfo.processIdentifier
-        let target = quickToolReturnApplication?.processIdentifier == ownPID ? nil : quickToolReturnApplication
-        // The launcher hides the main window, so the return target can be
-        // NookBox itself when it was opened from the menu bar while a NookBox
-        // window was frontmost. In that case only the window that held a
-        // focused text field keeps focus; otherwise hand it back to the app
-        // the user was typing in before NookBox came forward.
-        guard quickToolReturnWindow == nil, let target, !target.isTerminated else {
-            closeQuickToolWindow(restoringFocus: true)
-            return nil
-        }
+        let returnWindow = quickToolReturnWindow
+        let returnApplication = quickToolReturnApplication
         closeQuickToolWindow(restoringFocus: true)
+        pasteAfterReturningFocus(
+            source: "launcher",
+            returnWindow: returnWindow,
+            returnApplication: returnApplication
+        )
+        return nil
+    }
+
+    /// Pastes the current pasteboard content into whichever window held the
+    /// user's caret before a transient panel (launcher or clipboard) opened.
+    /// Falls back to keeping the value on the pasteboard when no editable
+    /// insertion point is focused or Accessibility permission is unavailable.
+    private func pasteAfterReturningFocus(
+        source: String,
+        returnWindow: NSWindow?,
+        returnApplication: NSRunningApplication?
+    ) {
+        pendingAutoPasteTask?.cancel()
+        if let returnWindow, returnWindow.isVisible {
+            pendingAutoPasteTask = Task { @MainActor [weak returnWindow] in
+                do { try await Task.sleep(for: .milliseconds(40)) } catch { return }
+                guard !Task.isCancelled, let returnWindow, returnWindow.isKeyWindow,
+                      !IsSecureEventInputEnabled(),
+                      let textView = returnWindow.firstResponder as? NSTextView,
+                      textView.isEditable,
+                      !(textView.delegate is NSSecureTextField),
+                      textView.accessibilitySubrole() != .secureTextField else {
+                    return
+                }
+                textView.paste(nil)
+            }
+            return
+        }
+
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        guard let target = returnApplication,
+              target.processIdentifier != ownPID,
+              !target.isTerminated else {
+            return
+        }
         let pid = target.processIdentifier
-        SelectedTextReader.diagnose("launcher insert -> pid \(pid) (\(target.localizedName ?? "?")) trusted=\(SelectedTextReader.isTrusted)")
-        Task { @MainActor in
+        SelectedTextReader.diagnose("\(source) insert -> pid \(pid) (\(target.localizedName ?? "?")) trusted=\(SelectedTextReader.isTrusted)")
+        pendingAutoPasteTask = Task { @MainActor in
             for _ in 0..<40 {
+                guard !Task.isCancelled else { return }
                 if NSWorkspace.shared.frontmostApplication?.processIdentifier == pid { break }
+                NSApp.yieldActivation(to: target)
                 target.activate(options: [])
                 do { try await Task.sleep(for: .milliseconds(25)) } catch { return }
             }
-            guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else {
-                SelectedTextReader.diagnose("pid \(pid) never became frontmost; skip paste")
+            guard !Task.isCancelled,
+                  NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else {
+                SelectedTextReader.diagnose("\(source) pid \(pid) never became frontmost; skip paste")
                 return
             }
             guard SelectedTextReader.isTrusted else {
-                SelectedTextReader.diagnose("pid \(pid) not trusted for accessibility; skip paste")
+                SelectedTextReader.diagnose("\(source) pid \(pid) not trusted for accessibility; skip paste")
                 return
             }
             guard SelectedTextReader.hasTextInsertionPoint(in: pid) else { return }
             do { try await Task.sleep(for: .milliseconds(120)) } catch { return }
-            guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else {
-                SelectedTextReader.diagnose("pid \(pid) lost focus before paste; skip")
+            guard !Task.isCancelled,
+                  NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else {
+                SelectedTextReader.diagnose("\(source) pid \(pid) lost focus before paste; skip")
                 return
             }
             _ = SelectedTextReader.requestPaste(in: pid)
         }
-        return nil
     }
 
     private func requestSelectionAccess(for feature: String) {
@@ -863,11 +906,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             NSApp.activate(ignoringOtherApps: true)
             return
         }
+        pendingAutoPasteTask?.cancel()
         if captureController?.isActive == true { captureController?.cancelByUser() }
         let ownPID = ProcessInfo.processInfo.processIdentifier
         let front = NSWorkspace.shared.frontmostApplication
-        clipboardReturnApplication = front?.processIdentifier == ownPID ? lastExternalApplication : front
-        clipboardReturnWindow = focusReturnWindow(frontmost: front)
+        clipboardReturnApplication = front?.processIdentifier == ownPID
+            ? (quickToolReturnApplication ?? lastExternalApplication)
+            : front
+        clipboardReturnWindow = focusReturnWindow(frontmost: front) ?? quickToolReturnWindow
         window?.orderOut(nil)
         NSApp.activate(ignoringOtherApps: true)
         if section == .tools { clipboard.prepareForTools() }
@@ -942,8 +988,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     private func copyClipboardEntry(_ entry: ClipboardEntry) {
-        do { try clipboard.copy(entry); closeClipboardWindow() }
-        catch { clipboard.reportCopyError(error) }
+        let returnWindow = clipboardReturnWindow
+        let returnApplication = clipboardReturnApplication
+        do {
+            try clipboard.copy(entry)
+        } catch {
+            clipboard.reportCopyError(error)
+            return
+        }
+        closeClipboardWindow()
+        pasteAfterReturningFocus(
+            source: "clipboard",
+            returnWindow: returnWindow,
+            returnApplication: returnApplication
+        )
     }
 
     private func copyGeneratedText(_ text: String) {
@@ -955,13 +1013,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     private func closeClipboardWindow() {
-        clipboardWindow?.orderOut(nil)
-        window?.orderOut(nil)
-        // Opened from a NookBox window (toolbox, editor...): go back there so a
-        // paste lands where the user was working, not in the last other app.
-        restoreFocus(to: clipboardReturnWindow, or: clipboardReturnApplication)
+        let returnWindow = clipboardReturnWindow
+        let returnApplication = clipboardReturnApplication
         clipboardReturnApplication = nil
         clipboardReturnWindow = nil
+        // Opened from a NookBox window (toolbox, editor...): go back there so a
+        // paste lands where the user was working, not in the last other app.
+        restoreFocus(to: returnWindow, or: returnApplication)
+        clipboardWindow?.orderOut(nil)
+        window?.orderOut(nil)
     }
 
     private func restoreCaptureApplication() {

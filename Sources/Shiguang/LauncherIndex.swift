@@ -201,13 +201,79 @@ private extension String {
 
 @MainActor
 enum LauncherAction {
+    static func isCurrentApplication(_ entry: LauncherEntry,
+                                     currentBundleURL: URL = Bundle.main.bundleURL,
+                                     currentBundleIdentifier: String? = Bundle.main.bundleIdentifier) -> Bool {
+        guard entry.kind == .application else { return false }
+        let targetURL = entry.url.resolvingSymlinksInPath().standardizedFileURL
+        if targetURL == currentBundleURL.resolvingSymlinksInPath().standardizedFileURL {
+            return true
+        }
+        if let currentBundleIdentifier,
+           let targetIdentifier = Bundle(url: entry.url)?.bundleIdentifier,
+           currentBundleIdentifier == targetIdentifier {
+            return true
+        }
+        return false
+    }
+
     static func open(_ entry: LauncherEntry) -> String? {
         switch entry.kind {
         case .path:
             return revealOrOpen(entry.url)
-        case .application, .file:
-            return NSWorkspace.shared.open(entry.url) ? nil : "无法打开 \(entry.title)"
+        case .application:
+            return openApplication(entry.url, title: entry.title)
+        case .file:
+            return openFile(entry.url, title: entry.title)
         }
+    }
+
+    private static func openApplication(_ url: URL, title: String) -> String? {
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            return "无法打开 \(title)"
+        }
+        if let running = runningApplication(for: url) {
+            NSApp?.yieldActivation(to: running)
+            if running.isHidden { running.unhide() }
+        }
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.activates = true
+        configuration.hidesOthers = false
+        NSWorkspace.shared.openApplication(at: url, configuration: configuration) { app, error in
+            Task { @MainActor in
+                if let app {
+                    if app.isHidden { app.unhide() }
+                    if !app.isActive { app.activate() }
+                } else if error != nil {
+                    _ = NSWorkspace.shared.open(url)
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func openFile(_ url: URL, title: String) -> String? {
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            return "无法打开 \(title)"
+        }
+        if let handlerURL = NSWorkspace.shared.urlForApplication(toOpen: url),
+           let running = runningApplication(for: handlerURL) {
+            NSApp?.yieldActivation(to: running)
+            if running.isHidden { running.unhide() }
+        }
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.activates = true
+        NSWorkspace.shared.open(url, configuration: configuration) { app, error in
+            Task { @MainActor in
+                if let app {
+                    if app.isHidden { app.unhide() }
+                    if !app.isActive { app.activate() }
+                } else if error != nil {
+                    _ = NSWorkspace.shared.open(url)
+                }
+            }
+        }
+        return nil
     }
 
     private static func revealOrOpen(_ url: URL) -> String? {
@@ -215,8 +281,9 @@ enum LauncherAction {
         let exists = FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory)
         if exists {
             if isDirectory.boolValue {
-                return NSWorkspace.shared.open(url) ? nil : "无法打开 \(url.path)"
+                return openInFinder(url)
             }
+            yieldActivationToFinder()
             NSWorkspace.shared.activateFileViewerSelecting([url])
             return nil
         }
@@ -226,7 +293,44 @@ enum LauncherAction {
               parentIsDirectory.boolValue else {
             return "找不到路径：\(url.path)"
         }
-        return NSWorkspace.shared.open(parent) ? nil : "无法打开 \(parent.path)"
+        return openInFinder(parent)
+    }
+
+    private static func openInFinder(_ url: URL) -> String? {
+        yieldActivationToFinder()
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.activates = true
+        NSWorkspace.shared.open(url, configuration: configuration) { app, error in
+            Task { @MainActor in
+                if let app {
+                    if app.isHidden { app.unhide() }
+                    if !app.isActive { app.activate() }
+                } else if error != nil {
+                    _ = NSWorkspace.shared.open(url)
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func yieldActivationToFinder() {
+        guard let finder = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.finder")
+            .first(where: { !$0.isTerminated }) else { return }
+        NSApp?.yieldActivation(to: finder)
+        if finder.isHidden { finder.unhide() }
+    }
+
+    private static func runningApplication(for applicationURL: URL) -> NSRunningApplication? {
+        if let bundleID = Bundle(url: applicationURL)?.bundleIdentifier,
+           let match = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
+            .first(where: { !$0.isTerminated }) {
+            return match
+        }
+        let resolved = applicationURL.resolvingSymlinksInPath().standardizedFileURL
+        return NSWorkspace.shared.runningApplications.first { app in
+            !app.isTerminated &&
+                app.bundleURL?.resolvingSymlinksInPath().standardizedFileURL == resolved
+        }
     }
 
     static func icon(for entry: LauncherEntry) -> NSImage {
