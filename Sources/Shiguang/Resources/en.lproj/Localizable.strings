@@ -504,6 +504,7 @@
 "一层" = "One level";
 "两层" = "Two levels";
 "新建文件、应用和常用目录按类展开" = "Group new files, apps, and favorite folders";
+"新建文件、压缩、移动复制、应用和常用目录按类展开" = "Group new files, compression, copy/move, apps, and favorite folders";
 "操作直接显示在右键菜单" = "Show actions directly in the context menu";
 "常用目录" = "Favorite Folders";
 "添加目录" = "Add Folder";
@@ -521,12 +522,19 @@
 "桌面" = "Desktop";
 "文稿" = "Documents";
 "下载" = "Downloads";
+"压缩为" = "Compress As";
 "压缩为 ZIP" = "Compress to ZIP";
+"压缩为 TAR.GZ" = "Compress to TAR.GZ";
+"压缩为 7Z" = "Compress to 7Z";
+"压缩为 TAR.XZ" = "Compress to TAR.XZ";
+"压缩为 TAR.BZ2" = "Compress to TAR.BZ2";
+"压缩为 TAR" = "Compress to TAR";
 "解压到此处" = "Extract Here";
 "归档" = "Archive";
 "请选择同一个文件夹中的项目进行压缩。" = "Select items in the same folder to compress them together.";
 "请选择支持解压的压缩文件。" = "Select a supported archive to extract.";
 "无法创建 ZIP，请检查文件权限和可用空间。" = "Could not create the ZIP. Check file permissions and available storage.";
+"无法创建压缩包，请检查文件权限和可用空间。" = "Could not create the archive. Check file permissions and available storage.";
 "无法解压。请检查压缩包是否完整、是否需要密码，以及可用空间。" = "Could not extract the archive. Check whether it is intact or password-protected, and check available storage.";
 "压缩包包含指向目标目录之外的链接或不支持的项目。" = "The archive contains links outside the destination or unsupported items.";
 "访达扩展" = "Finder Extension";
@@ -558,7 +566,9 @@
 "复制路径" = "Copy Path";
 "复制文件名" = "Copy Name";
 "在终端中打开" = "Open in Terminal";
+"复制到" = "Copy To";
 "复制到…" = "Copy To…";
+"移动到" = "Move To";
 "移动到…" = "Move To…";
 "选择复制到的文件夹" = "Choose Copy Destination";
 "选择移动到的文件夹" = "Choose Move Destination";

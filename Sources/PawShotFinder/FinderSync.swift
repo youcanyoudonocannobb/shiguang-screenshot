@@ -57,10 +57,11 @@ final class PawShotFinderSync: FIFinderSync {
         }, uniquingKeysWith: { first, _ in first })
         let menuIDs = Set(favorites.map(\.id) + apps.map(\.id))
         menuTags = menuTags.filter { menuIDs.contains($0.key) }
-        let keys = ["新建文件", "复制路径", "复制文件名", "在终端中打开", "复制到…", "移动到…",
-                    "常用目录", "打开「%@」", "压缩为 ZIP", "解压到此处", "用应用打开", "用「%@」打开"] +
-            FinderFileFormat.allCases.flatMap { [$0.menuTitle, $0.windowTitle] }
-        let bundle = Bundle(url: containingApp) ?? .main
+        let keys = ["新建文件", "复制路径", "复制文件名", "在终端中打开", "复制到", "复制到…", "移动到", "移动到…",
+                    "选择文件夹…", "常用目录", "打开「%@」", "压缩为", "解压到此处", "用应用打开", "用「%@」打开"] +
+            FinderFileFormat.allCases.flatMap { [$0.menuTitle, $0.windowTitle] } +
+            FinderArchiveFormat.allCases.flatMap { [$0.menuTitle, $0.flatTitle] }
+        let bundle = Bundle(for: PawShotFinderSync.self)
         titles = Dictionary(uniqueKeysWithValues: keys.map {
             ($0, AppLocalization.text($0, language: settings?.language ?? .simplifiedChinese, bundle: bundle))
         })
@@ -110,7 +111,7 @@ final class PawShotFinderSync: FIFinderSync {
                 add("解压到此处", icon: "tray.and.arrow.up", #selector(extract(_:)), to: actions)
             }
             if canTransfer, request.paths.allSatisfy({ $0.parent == request.paths.first?.parent }) {
-                add("压缩为 ZIP", icon: "archivebox", #selector(compress(_:)), to: actions)
+                addCompress(to: actions)
             }
             add("复制路径", icon: "link", #selector(copySelectedPaths(_:)), to: actions)
             add("复制文件名", icon: "textformat", #selector(copySelectedNames(_:)), to: actions)
@@ -118,8 +119,8 @@ final class PawShotFinderSync: FIFinderSync {
                 add("在终端中打开", icon: "terminal", #selector(openSelectedTerminal(_:)), to: actions)
             }
             if canTransfer {
-                add("复制到…", icon: "doc.on.doc", #selector(copyInto(_:)), to: actions)
-                add("移动到…", icon: "arrow.right.to.line", #selector(moveInto(_:)), to: actions)
+                addTransfer(.copy, to: actions)
+                addTransfer(.move, to: actions)
             }
         default:
             return nil
@@ -139,6 +140,43 @@ final class PawShotFinderSync: FIFinderSync {
         for (format, icon, action) in entries {
             add(depth == .one ? format.windowTitle : format.menuTitle, icon: icon, action, to: formats)
         }
+    }
+
+    private func addCompress(to menu: NSMenu) {
+        let formats = actionGroup("压缩为", icon: "archivebox", in: menu)
+        let entries: [(FinderArchiveFormat, String, Selector)] = [
+            (.zip, "doc.zipper", #selector(compressZip(_:))),
+            (.tarGz, "shippingbox", #selector(compressTarGz(_:))),
+            (.sevenZ, "archivebox", #selector(compress7z(_:))),
+            (.tarXz, "cube.box", #selector(compressTarXz(_:))),
+            (.tarBz2, "shippingbox", #selector(compressTarBz2(_:))),
+            (.tar, "tray.full", #selector(compressTar(_:))),
+        ]
+        for (format, icon, action) in entries {
+            add(depth == .one ? format.flatTitle : format.menuTitle, icon: icon, action, to: formats)
+        }
+    }
+
+    private func addTransfer(_ operation: FinderTransfer, to menu: NSMenu) {
+        let titleKey = operation == .copy ? "复制到" : "移动到"
+        let flatKey = operation == .copy ? "复制到…" : "移动到…"
+        let icon = operation == .copy ? "doc.on.doc" : "arrow.right.to.line"
+        let pickerAction = operation == .copy ? #selector(copyInto(_:)) : #selector(moveInto(_:))
+        let favoriteAction = operation == .copy ? #selector(copyToFavorite(_:)) : #selector(moveToFavorite(_:))
+        guard depth == .two else {
+            add(flatKey, icon: icon, pickerAction, to: menu)
+            return
+        }
+        let destinations = actionGroup(titleKey, icon: icon, in: menu)
+        for favorite in favorites {
+            let item = destinations.addItem(withTitle: favorite.title, action: favoriteAction, keyEquivalent: "")
+            item.tag = tag(for: favorite.id)
+            setImage(favorite.symbol, on: item)
+        }
+        if !favorites.isEmpty {
+            destinations.addItem(.separator())
+        }
+        add("选择文件夹…", icon: "folder", pickerAction, to: destinations)
     }
 
     private func addFavorites(to menu: NSMenu) {
@@ -239,7 +277,7 @@ final class PawShotFinderSync: FIFinderSync {
 
     private func iconColor(for symbol: String) -> NSColor {
         switch symbol {
-        case "archivebox", "star", "curlybraces": return .systemOrange
+        case "archivebox", "doc.zipper", "shippingbox", "cube.box", "tray.full", "star", "curlybraces": return .systemOrange
         case "tray.and.arrow.up", "tablecells", "arrow.down.circle": return .systemGreen
         case "doc.badge.plus", "doc.richtext", "textformat", "arrow.right.to.line": return .systemPurple
         case "terminal", "desktopcomputer": return .systemIndigo
@@ -267,8 +305,20 @@ final class PawShotFinderSync: FIFinderSync {
     @objc func openSelectedTerminal(_ sender: Any?) { send(.openTerminal, for: selection()) }
     @objc func copyInto(_ sender: Any?) { send(.transfer(.copy), for: selection()) }
     @objc func moveInto(_ sender: Any?) { send(.transfer(.move), for: selection()) }
-    @objc func compress(_ sender: Any?) { send(.archive(.compress), for: selection()) }
+    @objc func copyToFavorite(_ sender: Any?) { transferToFavorite(.copy, sender: sender) }
+    @objc func moveToFavorite(_ sender: Any?) { transferToFavorite(.move, sender: sender) }
+    @objc func compressZip(_ sender: Any?) { send(.archive(.compress(.zip)), for: selection()) }
+    @objc func compressTarGz(_ sender: Any?) { send(.archive(.compress(.tarGz)), for: selection()) }
+    @objc func compress7z(_ sender: Any?) { send(.archive(.compress(.sevenZ)), for: selection()) }
+    @objc func compressTarXz(_ sender: Any?) { send(.archive(.compress(.tarXz)), for: selection()) }
+    @objc func compressTarBz2(_ sender: Any?) { send(.archive(.compress(.tarBz2)), for: selection()) }
+    @objc func compressTar(_ sender: Any?) { send(.archive(.compress(.tar)), for: selection()) }
     @objc func extract(_ sender: Any?) { send(.archive(.extract), for: selection()) }
+
+    private func transferToFavorite(_ operation: FinderTransfer, sender: Any?) {
+        guard let id = menuID(for: sender), favorites.contains(where: { $0.id == id }) else { return }
+        send(.transferToFavorite(operation, id), for: selection())
+    }
 
     @objc func openFavorite(_ sender: Any?) {
         guard let id = menuID(for: sender), favorites.contains(where: { $0.id == id }),

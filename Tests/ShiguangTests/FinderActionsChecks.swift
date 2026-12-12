@@ -37,8 +37,9 @@ struct FinderActionsChecks {
             let actions: [FinderAction] = [
                 .create(.text), .create(.markdown), .create(.json), .create(.csv),
                 .copyPaths, .copyNames, .openTerminal, .transfer(.copy), .transfer(.move),
-                .archive(.compress), .archive(.extract), .openFavorite(UUID()), .openWith(UUID()),
-            ]
+                .transferToFavorite(.copy, UUID()), .transferToFavorite(.move, UUID()),
+                .archive(.extract), .openFavorite(UUID()), .openWith(UUID()),
+            ] + FinderArchiveFormat.allCases.map { .archive(.compress($0)) }
             for action in actions {
                 let request = try grant.scope.request(action, for: [folder]).unwrap()
                 try check(try FinderActionRequest(url: request.url.unwrap()) == request, "Each action must round-trip Unicode paths")
@@ -50,7 +51,15 @@ struct FinderActionsChecks {
             let neighbour = root.deletingLastPathComponent().appendingPathComponent(root.lastPathComponent + "-other")
             try check(grant.scope.request(.copyPaths, for: [file, neighbour]) == nil, "Reject selections outside the chosen folder")
             try check(grant.scope.request(.transfer(.move), for: [root]) == nil, "Do not move the granted folder")
-            try check(grant.scope.request(.archive(.compress), for: [root]) == nil, "Do not archive the granted root")
+            try check(grant.scope.request(.transferToFavorite(.move, UUID()), for: [root]) == nil, "Do not move the granted folder to a favorite")
+            try check(grant.scope.request(.transferToFavorite(.copy, UUID()), for: [root]) == nil, "Do not copy the granted folder to a favorite")
+            for format in FinderArchiveFormat.allCases {
+                try check(grant.scope.request(.archive(.compress(format)), for: [root]) == nil, "Do not archive the granted root as \(format.rawValue)")
+            }
+            for invalidRoute in ["compress-rar", "compress-", "copy-to-favorite-", "move-to-favorite-not-a-uuid"] {
+                let bad = try URL(string: "pawshot-finder://\(invalidRoute)?scope=\(grant.scope.id)&item=a").unwrap()
+                try check(FinderActionRequest(url: bad) == nil, "Reject invalid route \(invalidRoute)")
+            }
             try check(grant.scope.request(.copyNames, for: [file, file]) == nil, "Reject repeated paths")
             let legacy = URL(string: "pawshot-finder://new-markdown?scope=\(grant.scope.id)&folder=")!
             try check(FinderActionRequest(url: legacy) == grant.scope.request(.create(.markdown), for: [root]),
@@ -174,7 +183,7 @@ struct FinderActionsChecks {
             try check(narrow.scope.request(.create(.text), for: [second]) == nil, "A folder grant stops at its boundary")
             try check(global.scope.request(.create(.text), for: [first]) != nil, "Global menus include the first folder")
             try check(global.scope.request(.create(.text), for: [second]) != nil, "Global menus include sibling folders")
-            try check(global.scope.request(.archive(.compress), for: [global.scope.directory]) == nil,
+            try check(global.scope.request(.archive(.compress(.zip)), for: [global.scope.directory]) == nil,
                       "The startup disk itself cannot be archived")
 
             let location = try FinderFiles.destination(at: global.scope.relativePath(to: shortcut).unwrap(), in: global)
@@ -402,9 +411,9 @@ struct FinderActionsChecks {
             try note.write(to: folder.appendingPathComponent("notes.txt"))
             let grant = try FinderFiles.grant(for: root)
             let items = try [file, folder].map { try FinderFiles.item(at: grant.scope.relativePath(to: $0).unwrap(), in: grant) }
-            let zip = try FinderFiles.archive(.compress, items: items, in: grant).first.unwrap()
+            let zip = try FinderFiles.archive(.compress(.zip), items: items, in: grant).first.unwrap()
             let firstZIP = try Data(contentsOf: zip)
-            let nextZIP = try FinderFiles.archive(.compress, items: items, in: grant).first.unwrap()
+            let nextZIP = try FinderFiles.archive(.compress(.zip), items: items, in: grant).first.unwrap()
             try check(nextZIP.lastPathComponent == "归档 2.zip" && zip != nextZIP, "Compression chooses an unused name")
             try check(try Data(contentsOf: zip) == firstZIP, "Compression preserves the existing archive")
             let quarantine = Data("0081;00000000;PawShot Fixture;".utf8)
@@ -421,6 +430,22 @@ struct FinderActionsChecks {
                       "Contents of a selected folder survive the round trip")
             try check(getxattr(extractedFile.path, attribute, nil, 0, 0, 0) > 0, "Extraction preserves archive quarantine")
             try check(try Data(contentsOf: file) == note, "Compression keeps original files")
+
+            for format in FinderArchiveFormat.allCases where format != .zip {
+                let archive = try FinderFiles.archive(.compress(format), items: items, in: grant).first.unwrap()
+                try check(archive.lastPathComponent.hasSuffix(format.fileExtension),
+                          "Compression uses \(format.fileExtension) suffix")
+                let duplicate = try FinderFiles.archive(.compress(format), items: items, in: grant).first.unwrap()
+                try check(duplicate.lastPathComponent != archive.lastPathComponent &&
+                          duplicate.lastPathComponent.hasSuffix(format.fileExtension),
+                          "Repeated \(format.rawValue) compression chooses an unused name")
+                let item = try FinderFiles.item(at: grant.scope.relativePath(to: archive).unwrap(), in: grant)
+                let expanded = try FinderFiles.archive(.extract, items: [item], in: grant).first.unwrap()
+                try check(try Data(contentsOf: expanded.appendingPathComponent(file.lastPathComponent)) == note,
+                          "\(format.rawValue) preserves Unicode and @ filenames")
+                try check(try Data(contentsOf: expanded.appendingPathComponent("附件/notes.txt")) == note,
+                          "\(format.rawValue) preserves subfolder contents")
+            }
         }
     }
 
@@ -458,7 +483,7 @@ struct FinderActionsChecks {
             try fm.createSymbolicLink(atPath: fixture.appendingPathComponent("Outside link").path,
                                       withDestinationPath: "../..")
             let folder = try FinderFiles.item(at: grant.scope.relativePath(to: fixture).unwrap(), in: grant)
-            let zip = try FinderFiles.archive(.compress, items: [folder], in: grant).first.unwrap()
+            let zip = try FinderFiles.archive(.compress(.zip), items: [folder], in: grant).first.unwrap()
             let archived = try FinderFiles.item(at: grant.scope.relativePath(to: zip).unwrap(), in: grant)
             do {
                 _ = try FinderFiles.archive(.extract, items: [archived], in: grant)

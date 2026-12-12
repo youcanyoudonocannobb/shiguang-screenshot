@@ -92,7 +92,7 @@ enum FinderArchiveError: LocalizedError, Equatable {
         switch self {
         case .differentFolders: return L("请选择同一个文件夹中的项目进行压缩。")
         case .unsupported: return L("请选择支持解压的压缩文件。")
-        case .compressFailed: return L("无法创建 ZIP，请检查文件权限和可用空间。")
+        case .compressFailed: return L("无法创建压缩包，请检查文件权限和可用空间。")
         case .extractFailed: return L("无法解压。请检查压缩包是否完整、是否需要密码，以及可用空间。")
         case .unsafeContents: return L("压缩包包含指向目标目录之外的链接或不支持的项目。")
         }
@@ -395,7 +395,9 @@ extension FinderFiles {
     private static let quarantineAttribute = "com.apple.quarantine"
 
     static func archive(_ operation: FinderArchiveOperation, items: [FinderSelectedItem], in grant: FinderFolderGrant) throws -> [URL] {
-        if operation == .compress { return [try compress(items, in: grant)] }
+        if case .compress(let format) = operation {
+            return [try compress(items, format: format, in: grant)]
+        }
 
         var completed: [URL] = []
         for item in items {
@@ -409,7 +411,8 @@ extension FinderFiles {
         return completed
     }
 
-    private static func compress(_ items: [FinderSelectedItem], in grant: FinderFolderGrant) throws -> URL {
+    private static func compress(_ items: [FinderSelectedItem], format: FinderArchiveFormat,
+                                 in grant: FinderFolderGrant) throws -> URL {
         guard let parent = items.first?.path.parent, items.allSatisfy({ $0.path.parent == parent }) else {
             throw FinderArchiveError.differentFolders
         }
@@ -423,16 +426,16 @@ extension FinderFiles {
             }
             try verifySources()
             return try withStagingDirectory(in: directory) { staging, stagingURL in
-                let filename = "compressed.zip"
+                let filename = format.stagingFilename
                 let output = stagingURL.appendingPathComponent(filename)
                 // Prefix operands to avoid interpreting Finder names as bsdtar options or @archive inputs.
                 let sources = names.map { "./" + $0 }
-                try runArchiveTool(["-c", "--format", "zip", "--one-file-system", "-f", output.path, "--"] + sources,
+                try runArchiveTool(format.tarArguments + ["--one-file-system", "-f", output.path, "--"] + sources,
                                    in: folder, failure: .compressFailed)
                 try verifySources()
                 try verifyDirectory(directory, at: folder)
                 return try publishArchiveItem(filename, from: staging, to: directory, at: folder,
-                                              base: archiveName, suffix: ".zip")
+                                              base: archiveName, suffix: format.fileExtension)
             }
         }
     }

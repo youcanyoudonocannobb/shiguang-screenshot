@@ -226,6 +226,17 @@ final class FinderActionsCoordinator: NSObject, ObservableObject, NSWindowDelega
             case .transfer(let operation):
                 let items = try request.paths.map { try FinderFiles.item(at: $0, in: grant) }
                 presentTransfer(operation, items: items, source: grant)
+            case .transferToFavorite(let operation, let id):
+                guard let destination = favorites.first(where: { $0.id == id })?.directory,
+                      (try? destination.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else {
+                    presentError(L("常用目录已移动或不可用。"))
+                    return
+                }
+                let items = try request.paths.map { try FinderFiles.item(at: $0, in: grant) }
+                performFileOperation {
+                    let target = try FinderFiles.grant(for: destination, localVolumeOnly: !grant.scope.coversAllFolders)
+                    return try FinderFiles.transfer(operation, items: items, from: grant, to: target)
+                }
             case .archive(let operation):
                 let paths = request.paths
                 performFileOperation {

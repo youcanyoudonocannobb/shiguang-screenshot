@@ -1416,7 +1416,7 @@ private struct SettingsDetailView: View {
                 .padding(.vertical, 12)
                 .frame(minHeight: 48)
                 SettingsSeparator()
-                SettingsRow("菜单层数", detail: finderActions.menuDepth == .two ? "新建文件、应用和常用目录按类展开" : "操作直接显示在右键菜单") {
+                SettingsRow("菜单层数", detail: finderActions.menuDepth == .two ? "新建文件、压缩、移动复制、应用和常用目录按类展开" : "操作直接显示在右键菜单") {
                     Picker("菜单层数", selection: $finderActions.menuDepth) {
                         ForEach(FinderMenuDepth.allCases, id: \.rawValue) { depth in
                             Text(LocalizedStringKey(depth.title)).tag(depth)

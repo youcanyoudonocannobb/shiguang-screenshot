@@ -46,8 +46,11 @@ CLANG_MODULE_CACHE_PATH="$CLANG_MODULE_CACHE_PATH" swiftc \
 FINDER_DIR="$PROJECT_DIR/Sources/PawShotFinder"
 FINDER_BUNDLE="$APP/Contents/PlugIns/PawShotFinder.appex"
 FINDER_ENTITLEMENTS="$FINDER_DIR/Finder.entitlements"
-mkdir -p "$FINDER_BUNDLE/Contents/MacOS"
+mkdir -p "$FINDER_BUNDLE/Contents/MacOS" "$FINDER_BUNDLE/Contents/Resources"
 cp "$FINDER_DIR/Info.plist" "$FINDER_BUNDLE/Contents/Info.plist"
+if compgen -G "$PROJECT_DIR/Sources/Shiguang/Resources/*.lproj" > /dev/null; then
+    cp -R "$PROJECT_DIR"/Sources/Shiguang/Resources/*.lproj "$FINDER_BUNDLE/Contents/Resources/"
+fi
 for key in CFBundleVersion CFBundleShortVersionString LSMinimumSystemVersion; do
     value="$(/usr/libexec/PlistBuddy -c "Print :$key" "$APP/Contents/Info.plist")"
     /usr/libexec/PlistBuddy -c "Set :$key $value" "$FINDER_BUNDLE/Contents/Info.plist"

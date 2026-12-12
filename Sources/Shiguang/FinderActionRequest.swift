@@ -33,9 +33,82 @@ enum FinderTransfer: String, Sendable {
     var confirmationTitle: String { self == .copy ? "复制到这里" : "移动到这里" }
 }
 
-enum FinderArchiveOperation: String, Sendable {
-    case compress = "compress-zip"
-    case extract = "extract-archive"
+enum FinderArchiveFormat: String, CaseIterable, Sendable {
+    case zip = "zip"
+    case tarGz = "tar-gz"
+    case sevenZ = "7z"
+    case tarXz = "tar-xz"
+    case tarBz2 = "tar-bz2"
+    case tar = "tar"
+
+    var fileExtension: String {
+        switch self {
+        case .zip: return ".zip"
+        case .tarGz: return ".tar.gz"
+        case .sevenZ: return ".7z"
+        case .tarXz: return ".tar.xz"
+        case .tarBz2: return ".tar.bz2"
+        case .tar: return ".tar"
+        }
+    }
+
+    var menuTitle: String {
+        switch self {
+        case .zip: return "ZIP (.zip)"
+        case .tarGz: return "TAR.GZ (.tar.gz)"
+        case .sevenZ: return "7Z (.7z)"
+        case .tarXz: return "TAR.XZ (.tar.xz)"
+        case .tarBz2: return "TAR.BZ2 (.tar.bz2)"
+        case .tar: return "TAR (.tar)"
+        }
+    }
+
+    var flatTitle: String {
+        switch self {
+        case .zip: return "压缩为 ZIP"
+        case .tarGz: return "压缩为 TAR.GZ"
+        case .sevenZ: return "压缩为 7Z"
+        case .tarXz: return "压缩为 TAR.XZ"
+        case .tarBz2: return "压缩为 TAR.BZ2"
+        case .tar: return "压缩为 TAR"
+        }
+    }
+
+    var stagingFilename: String { "compressed" + fileExtension }
+
+    var tarArguments: [String] {
+        switch self {
+        case .zip: return ["-c", "--format", "zip"]
+        case .tarGz: return ["-c", "-z"]
+        case .sevenZ: return ["-c", "--format", "7zip"]
+        case .tarXz: return ["-c", "-J"]
+        case .tarBz2: return ["-c", "-j"]
+        case .tar: return ["-c"]
+        }
+    }
+}
+
+enum FinderArchiveOperation: Equatable, Sendable {
+    case compress(FinderArchiveFormat)
+    case extract
+
+    fileprivate var route: String {
+        switch self {
+        case .compress(let format): return "compress-" + format.rawValue
+        case .extract: return "extract-archive"
+        }
+    }
+
+    fileprivate init?(route: String) {
+        if route == "extract-archive" {
+            self = .extract
+        } else if route.hasPrefix("compress-"),
+                  let format = FinderArchiveFormat(rawValue: String(route.dropFirst(9))) {
+            self = .compress(format)
+        } else {
+            return nil
+        }
+    }
 
     static func suffix(for name: String) -> String? {
         [".tar.gz", ".tar.bz2", ".tar.xz", ".zip", ".tgz", ".tbz2", ".txz", ".tar", ".7z", ".rar"]
@@ -47,6 +120,8 @@ enum FinderAction: Equatable {
     case create(FinderFileFormat)
     case copyPaths, copyNames, openTerminal
     case transfer(FinderTransfer)
+    /// Copies or moves the selection directly into a user-configured favorite folder.
+    case transferToFavorite(FinderTransfer, UUID)
     case archive(FinderArchiveOperation)
     case openFavorite(UUID)
     /// Opens the selection with an app the user added in Settings.
@@ -66,7 +141,9 @@ enum FinderAction: Equatable {
         case .copyNames: return "copy-names"
         case .openTerminal: return "open-terminal"
         case .transfer(let operation): return operation.rawValue + "-into"
-        case .archive(let operation): return operation.rawValue
+        case .transferToFavorite(let operation, let id):
+            return operation.rawValue + "-to-favorite-" + id.uuidString.lowercased()
+        case .archive(let operation): return operation.route
         case .openFavorite(let id): return "favorite-" + id.uuidString.lowercased()
         case .openWith(let id): return "open-with-" + id.uuidString.lowercased()
         }
@@ -81,8 +158,12 @@ enum FinderAction: Equatable {
         case "copy-into": self = .transfer(.copy)
         case "move-into": self = .transfer(.move)
         default:
-            if let operation = FinderArchiveOperation(rawValue: route) {
+            if let operation = FinderArchiveOperation(route: route) {
                 self = .archive(operation)
+            } else if let id = Self.id(in: route, after: "copy-to-favorite-") {
+                self = .transferToFavorite(.copy, id)
+            } else if let id = Self.id(in: route, after: "move-to-favorite-") {
+                self = .transferToFavorite(.move, id)
             } else if let id = Self.id(in: route, after: "favorite-") {
                 self = .openFavorite(id)
             } else if let id = Self.id(in: route, after: "open-with-") {
@@ -164,7 +245,7 @@ struct FinderActionRequest: Equatable {
         switch action {
         case .create, .openTerminal, .openFavorite:
             guard paths.count == 1 else { return nil }
-        case .transfer, .archive:
+        case .transfer, .transferToFavorite, .archive:
             guard !paths.contains(.root) else { return nil }
         default: break
         }
